@@ -72,6 +72,19 @@ function contentSender(tabId = 1, url = 'https://chatgpt.com/'): Browser.runtime
   return { tab: { id: tabId, url } as Browser.tabs.Tab, url };
 }
 
+/** A Gemini job whose redirect citation makes report preparation wait on `fetch`. */
+function geminiCitationJob(stored: Run, tabId: number, createdAt = Date.now()): CaptureJob {
+  return {
+    id: `${stored.id}:gemini`, runId: stored.id, provider: 'gemini', tabId,
+    state: 'queued', createdAt, attempts: 0, tabUnavailable: true,
+    domMarkdown: `A verified report from tab ${tabId} waits for its citation redirects.`,
+    domCitations: [{
+      url: `https://vertexaisearch.cloud.google.com/grounding-api-redirect/${stored.id}`,
+      contextBefore: 'citation', contextAfter: 'redirects', domOrder: 0,
+    }],
+  };
+}
+
 beforeEach(() => {
   let downloadId = 100;
   platform.downloadText.mockReset().mockImplementation(async () => downloadId++);
@@ -713,32 +726,20 @@ describe('coordinator run guards', () => {
     }
   });
 
-  it('runs at most two capture tasks through slow artifact saves at once', async () => {
-    const storedRuns = [
-      run({ chatgpt: provider('chatgpt', 945, 'capturing') }),
-      run({ claude: provider('claude', 946, 'capturing') }),
-      run({ gemini: provider('gemini', 947, 'capturing') }),
-    ];
-    const jobs = storedRuns.map((stored, index) => {
-      const providerId = Object.keys(stored.providerRuns)[0] as ProviderId;
-      return {
-        id: `${stored.id}:${providerId}`, runId: stored.id, provider: providerId,
-        tabId: 945 + index, state: 'queued' as const, createdAt: index + 1,
-        attempts: 0, tabUnavailable: true,
-        domMarkdown: `A verified report ${index} waits behind the bounded capture dispatcher.`, domCitations: [],
-      };
-    });
+  it('runs at most two capture tasks through slow report preparation at once', async () => {
+    const storedRuns = [945, 946, 947].map((tabId) => run({ gemini: provider('gemini', tabId, 'capturing') }));
+    const jobs = storedRuns.map((stored, index) => geminiCitationJob(stored, 945 + index, index + 1));
     const releases: Array<() => void> = [];
-    platform.downloadText.mockImplementation(() => new Promise<number>((resolve) => {
-      const downloadId = 200 + releases.length;
-      releases.push(() => resolve(downloadId));
-    }));
+    vi.stubGlobal('fetch', vi.fn(() => new Promise((resolve) => {
+      const url = `https://canonical.test/bounded-${releases.length}`;
+      releases.push(() => resolve({ url }));
+    })));
     try {
       for (const stored of storedRuns) await putRun(stored);
       for (const job of jobs) await putJob(job);
       const drain = coordinatorTestHooks.processCaptureQueue();
       await vi.waitFor(() => expect(releases).toHaveLength(2));
-      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 20));
       expect(releases).toHaveLength(2);
       releases[0]!();
       await vi.waitFor(() => expect(releases).toHaveLength(3));
@@ -751,6 +752,149 @@ describe('coordinator run guards', () => {
     } finally {
       for (const release of releases) release();
       await coordinatorTestHooks.waitForCaptureQueueIdle();
+      for (const job of jobs) await deleteJob(job.id);
+    }
+  });
+
+  it('keeps capturing other reports while two artifact saves are stuck', async () => {
+    const storedRuns = [
+      run({ chatgpt: provider('chatgpt', 9451, 'capturing') }),
+      run({ claude: provider('claude', 9452, 'capturing') }),
+      run({ grok: provider('grok', 9453, 'capturing') }),
+    ];
+    const jobs = storedRuns.map((stored, index): CaptureJob => {
+      const providerId = Object.keys(stored.providerRuns)[0] as ProviderId;
+      return {
+        id: `${stored.id}:${providerId}`, runId: stored.id, provider: providerId,
+        tabId: 9451 + index, state: 'queued', createdAt: index + 1, attempts: 0, tabUnavailable: true,
+        domMarkdown: `A verified report ${index} must not wait for another report's file save.`, domCitations: [],
+      };
+    });
+    let releaseSaves!: () => void;
+    const saveGate = new Promise<void>((resolve) => { releaseSaves = resolve; });
+    platform.downloadText.mockImplementation(async (path) => {
+      if (!String(path).includes(storedRuns[2]!.reportFolder)) await saveGate;
+      return 200;
+    });
+    try {
+      for (const stored of storedRuns) await putRun(stored);
+      for (const job of jobs) await putJob(job);
+      const drain = coordinatorTestHooks.processCaptureQueue();
+      await vi.waitFor(async () => expect(await getRun(storedRuns[2]!.id)).toMatchObject({
+        status: 'complete', completedAt: expect.any(Number),
+      }));
+      expect((await getRun(storedRuns[0]!.id))?.completedAt).toBeUndefined();
+      expect((await getRun(storedRuns[1]!.id))?.completedAt).toBeUndefined();
+      releaseSaves();
+      await drain;
+      for (const stored of storedRuns) {
+        expect(await getRun(stored.id)).toMatchObject({ status: 'complete', completedAt: expect.any(Number) });
+      }
+    } finally {
+      releaseSaves();
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+      for (const job of jobs) await deleteJob(job.id);
+    }
+  });
+
+  it.each(['recovery settlement', 'finalization'])('keeps reconciling while a %s save is stuck', async (stuck) => {
+    const recovering = stuck === 'recovery settlement';
+    const blocked = recovering
+      ? run({ chatgpt: provider('chatgpt', 9461, 'capturing') })
+      : run({ chatgpt: provider('chatgpt', 9461, 'failed') }, 'complete');
+    const monitored = run({ claude: provider('claude', 9462, 'researching') });
+    const id = `${blocked.id}:chatgpt`;
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => { releaseSave = resolve; });
+    platform.downloadText.mockImplementation(async (path) => {
+      if (String(path).includes(blocked.reportFolder)) await saveGate;
+      return 200;
+    });
+    tabsGet.mockRejectedValue(new Error('No tab with that ID.'));
+    try {
+      await putRun(blocked);
+      await putRun(monitored);
+      if (recovering) await putJob({
+        id, runId: blocked.id, provider: 'chatgpt', tabId: 9461, state: 'paused',
+        createdAt: Date.now(), attempts: 3, tabUnavailable: true,
+        domMarkdown: 'A paused report whose failure details are being saved slowly.', domCitations: [],
+      });
+      const sweeps = (async () => {
+        for (let sweep = 0; sweep < 3; sweep += 1) await coordinatorTestHooks.sweepRuns();
+        return 'swept';
+      })();
+      await expect(Promise.race([
+        sweeps, new Promise((resolve) => setTimeout(() => resolve('blocked'), 1_000)),
+      ])).resolves.toBe('swept');
+      expect(platform.downloadText).toHaveBeenCalledWith(`${blocked.downloadFolder}/FAILED-chatgpt.md`, expect.any(String));
+      expect((await getRun(monitored.id))?.providerRuns.claude?.status).toBe('interrupted');
+      expect((await getRun(blocked.id))?.completedAt).toBeUndefined();
+
+      vi.mocked(browser.runtime.sendMessage).mockClear();
+      releaseSave();
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+      expect(await getRun(blocked.id)).toMatchObject({ status: 'complete', completedAt: expect.any(Number) });
+      expect(browser.runtime.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'runs:changed' }));
+    } finally {
+      releaseSave();
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+      await deleteJob(id);
+    }
+  });
+
+  it('runs later captures when the oldest ones repeatedly fail to take their leases', async () => {
+    const storedRuns = [9471, 9472, 9473, 9474].map((tabId) => run({ chatgpt: provider('chatgpt', tabId, 'capturing') }));
+    const jobs = storedRuns.map((stored, index): CaptureJob => ({
+      id: `${stored.id}:chatgpt`, runId: stored.id, provider: 'chatgpt', tabId: 9471 + index,
+      state: 'queued', createdAt: index + 1, attempts: 0, tabUnavailable: true,
+      domMarkdown: `A verified report ${index} queued while storage is nearly full.`, domCitations: [],
+    }));
+    const failing = new Set([jobs[0]!.id, jobs[1]!.id]);
+    tabsGet.mockRejectedValue(new Error('No tab with that ID.'));
+    const originalPut = IDBObjectStore.prototype.put;
+    const leaseWrites = new Map<string, number>();
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      for (const stored of storedRuns) await putRun(stored);
+      for (const job of jobs) await putJob(job);
+      const putSpy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+        const job = value as CaptureJob;
+        if (this.name === 'jobs' && failing.has(job.id) && job.state === 'leased') {
+          leaseWrites.set(job.id, (leaseWrites.get(job.id) ?? 0) + 1);
+          throw new DOMException('storage full', 'QuotaExceededError');
+        }
+        return originalPut.call(this, value, key);
+      });
+      try {
+        // Hold both failing claims until the scan has filled every slot with them.
+        let releaseClaims!: () => void;
+        const claimGate = new Promise<void>((resolve) => { releaseClaims = resolve; });
+        const heldLocks = storedRuns.slice(0, 2).map((stored) => (
+          coordinatorTestHooks.serializeCapture(`${stored.id}:chatgpt`, () => claimGate)
+        ));
+        const drain = coordinatorTestHooks.processCaptureQueue();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(leaseWrites.size).toBe(0);
+        releaseClaims();
+        await Promise.all([...heldLocks, drain]);
+        for (const stored of storedRuns.slice(2)) {
+          expect((await getRun(stored.id))?.providerRuns.chatgpt?.status).toBe('complete');
+        }
+        expect([...leaseWrites.values()]).toEqual([1, 1]);
+
+        // Each alarm sweep grants a failed job exactly one more try.
+        await coordinatorTestHooks.sweepRuns();
+        await coordinatorTestHooks.waitForCaptureQueueIdle();
+        expect([...leaseWrites.values()]).toEqual([2, 2]);
+      } finally { putSpy.mockRestore(); }
+
+      await coordinatorTestHooks.sweepRuns();
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+      for (const stored of storedRuns) {
+        expect((await getRun(stored.id))?.providerRuns.chatgpt?.status).toBe('complete');
+      }
+    } finally {
+      consoleError.mockRestore();
       for (const job of jobs) await deleteJob(job.id);
     }
   });
@@ -814,6 +958,121 @@ describe('coordinator run guards', () => {
       expect(clipboard).toBe('private clipboard');
       expect(await getCapture(id)).toMatchObject({ captureMethod: 'dom_only', rawMarkdown: domReport });
       expect((await getRun(stored.id))?.providerRuns.chatgpt?.status).toBe('complete');
+    } finally {
+      releaseCopy();
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+      await deleteJob(id);
+    }
+  });
+
+  it('starts the replacement for an ended capture while its cancelled task is still winding down', async () => {
+    const storedRuns = [9481, 9482].map((tabId) => run({ gemini: provider('gemini', tabId, 'capturing') }));
+    const jobs = storedRuns.map((stored, index) => geminiCitationJob(stored, 9481 + index, index + 1));
+    const releases: Array<() => void> = [];
+    const fetchSpy = vi.fn(async () => {
+      // Only the two original tasks stall; the replacement resolves its citation at once.
+      if (releases.length < 2) await new Promise<void>((resolve) => { releases.push(resolve); });
+      return { url: 'https://canonical.test/ended' };
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      for (const stored of storedRuns) await putRun(stored);
+      for (const job of jobs) await putJob(job);
+      const drain = coordinatorTestHooks.processCaptureQueue();
+      await vi.waitFor(() => expect(releases).toHaveLength(2));
+      await expect(coordinatorTestHooks.handleRequest({
+        type: 'provider:end', runId: storedRuns[0]!.id, provider: 'gemini',
+      }, {})).resolves.toEqual({ ok: true });
+
+      await vi.waitFor(async () => expect((await getRun(storedRuns[0]!.id))?.providerRuns.gemini?.status).toBe('complete'));
+      expect((await getRun(storedRuns[1]!.id))?.providerRuns.gemini?.status).toBe('capturing');
+      for (const release of releases) release();
+      await drain;
+      expect((await getRun(storedRuns[1]!.id))?.providerRuns.gemini?.status).toBe('complete');
+    } finally {
+      for (const release of releases) release();
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+      for (const job of jobs) await deleteJob(job.id);
+    }
+  });
+
+  it('finishes a closed-tab report when a queue scan races the tab removal for its lease', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 9483, 'capturing') });
+    const id = `${stored.id}:chatgpt`;
+    let releaseLock!: () => void;
+    const lockGate = new Promise<void>((resolve) => { releaseLock = resolve; });
+    tabsGet.mockRejectedValue(new Error('No tab with that ID.'));
+    try {
+      await putRun(stored);
+      await putJob({
+        id, runId: stored.id, provider: 'chatgpt', tabId: 9483, state: 'queued', createdAt: Date.now(), attempts: 0,
+        domMarkdown: 'A verified report whose tab closes just as the queue picks it up.', domCitations: [],
+      });
+      // Queue the tab removal, then the scan's claim, behind one held capture lock.
+      const held = coordinatorTestHooks.serializeCapture(id, () => lockGate);
+      const removal = coordinatorTestHooks.interruptRemovedTab(9483);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const drain = coordinatorTestHooks.processCaptureQueue();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      releaseLock();
+      await Promise.all([held, removal, drain]);
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+
+      expect(await getJob(id)).toBeUndefined();
+      expect(await getCapture(id)).toMatchObject({ captureMethod: 'dom_only' });
+      expect((await getRun(stored.id))?.providerRuns.chatgpt?.status).toBe('complete');
+    } finally {
+      releaseLock();
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+      await deleteJob(id);
+    }
+  });
+
+  it('keeps an in-flight capture running when End cannot requeue its job', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 9484, 'capturing') });
+    const id = `${stored.id}:chatgpt`;
+    const report = 'A verified report keeps copying when ending its provider hits a storage failure.';
+    let clipboard = 'private clipboard';
+    let releaseCopy!: () => void;
+    const copyGate = new Promise<void>((resolve) => { releaseCopy = resolve; });
+    platform.readClipboard.mockImplementation(async () => clipboard);
+    platform.writeClipboard.mockImplementation(async (text: string) => { clipboard = text; });
+    platform.sendTabEvent.mockImplementation(async (_tabId, event) => {
+      if ((event as { type?: string }).type !== 'capture:copy-now') return undefined;
+      await copyGate;
+      clipboard = report;
+      return { ok: true, copyConfirmed: true };
+    });
+    tabsGet.mockResolvedValue({ id: 9484, url: 'https://chatgpt.com/' } as Browser.tabs.Tab);
+    try {
+      await putRun(stored);
+      await putJob({
+        id, runId: stored.id, provider: 'chatgpt', tabId: 9484, state: 'queued', createdAt: Date.now(), attempts: 0,
+        domMarkdown: report, domCitations: [],
+      });
+      const drain = coordinatorTestHooks.processCaptureQueue();
+      await vi.waitFor(() => expect(platform.sendTabEvent).toHaveBeenCalledWith(
+        9484, expect.objectContaining({ type: 'capture:copy-now' }),
+      ));
+      const originalPut = IDBObjectStore.prototype.put;
+      const putSpy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+        if (this.name === 'jobs' && (value as CaptureJob).id === id) {
+          throw new DOMException('storage full', 'QuotaExceededError');
+        }
+        return originalPut.call(this, value, key);
+      });
+      try {
+        await expect(coordinatorTestHooks.handleRequest({
+          type: 'provider:end', runId: stored.id, provider: 'chatgpt',
+        }, {})).resolves.toMatchObject({ ok: false });
+      } finally { putSpy.mockRestore(); }
+
+      releaseCopy();
+      await drain;
+      expect(await getJob(id)).toBeUndefined();
+      expect(await getCapture(id)).toMatchObject({ captureMethod: 'copy_only', rawMarkdown: report });
+      expect((await getRun(stored.id))?.providerRuns.chatgpt?.status).toBe('complete');
+      expect(clipboard).toBe('private clipboard');
     } finally {
       releaseCopy();
       await coordinatorTestHooks.waitForCaptureQueueIdle();
