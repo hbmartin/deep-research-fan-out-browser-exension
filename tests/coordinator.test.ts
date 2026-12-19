@@ -965,6 +965,121 @@ describe('coordinator run guards', () => {
     }
   });
 
+  it('starts the replacement for an ended capture while its cancelled task is still winding down', async () => {
+    const storedRuns = [9481, 9482].map((tabId) => run({ gemini: provider('gemini', tabId, 'capturing') }));
+    const jobs = storedRuns.map((stored, index) => geminiCitationJob(stored, 9481 + index, index + 1));
+    const releases: Array<() => void> = [];
+    const fetchSpy = vi.fn(async () => {
+      // Only the two original tasks stall; the replacement resolves its citation at once.
+      if (releases.length < 2) await new Promise<void>((resolve) => { releases.push(resolve); });
+      return { url: 'https://canonical.test/ended' };
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      for (const stored of storedRuns) await putRun(stored);
+      for (const job of jobs) await putJob(job);
+      const drain = coordinatorTestHooks.processCaptureQueue();
+      await vi.waitFor(() => expect(releases).toHaveLength(2));
+      await expect(coordinatorTestHooks.handleRequest({
+        type: 'provider:end', runId: storedRuns[0]!.id, provider: 'gemini',
+      }, {})).resolves.toEqual({ ok: true });
+
+      await vi.waitFor(async () => expect((await getRun(storedRuns[0]!.id))?.providerRuns.gemini?.status).toBe('complete'));
+      expect((await getRun(storedRuns[1]!.id))?.providerRuns.gemini?.status).toBe('capturing');
+      for (const release of releases) release();
+      await drain;
+      expect((await getRun(storedRuns[1]!.id))?.providerRuns.gemini?.status).toBe('complete');
+    } finally {
+      for (const release of releases) release();
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+      for (const job of jobs) await deleteJob(job.id);
+    }
+  });
+
+  it('finishes a closed-tab report when a queue scan races the tab removal for its lease', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 9483, 'capturing') });
+    const id = `${stored.id}:chatgpt`;
+    let releaseLock!: () => void;
+    const lockGate = new Promise<void>((resolve) => { releaseLock = resolve; });
+    tabsGet.mockRejectedValue(new Error('No tab with that ID.'));
+    try {
+      await putRun(stored);
+      await putJob({
+        id, runId: stored.id, provider: 'chatgpt', tabId: 9483, state: 'queued', createdAt: Date.now(), attempts: 0,
+        domMarkdown: 'A verified report whose tab closes just as the queue picks it up.', domCitations: [],
+      });
+      // Queue the tab removal, then the scan's claim, behind one held capture lock.
+      const held = coordinatorTestHooks.serializeCapture(id, () => lockGate);
+      const removal = coordinatorTestHooks.interruptRemovedTab(9483);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const drain = coordinatorTestHooks.processCaptureQueue();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      releaseLock();
+      await Promise.all([held, removal, drain]);
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+
+      expect(await getJob(id)).toBeUndefined();
+      expect(await getCapture(id)).toMatchObject({ captureMethod: 'dom_only' });
+      expect((await getRun(stored.id))?.providerRuns.chatgpt?.status).toBe('complete');
+    } finally {
+      releaseLock();
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+      await deleteJob(id);
+    }
+  });
+
+  it('keeps an in-flight capture running when End cannot requeue its job', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 9484, 'capturing') });
+    const id = `${stored.id}:chatgpt`;
+    const report = 'A verified report keeps copying when ending its provider hits a storage failure.';
+    let clipboard = 'private clipboard';
+    let releaseCopy!: () => void;
+    const copyGate = new Promise<void>((resolve) => { releaseCopy = resolve; });
+    platform.readClipboard.mockImplementation(async () => clipboard);
+    platform.writeClipboard.mockImplementation(async (text: string) => { clipboard = text; });
+    platform.sendTabEvent.mockImplementation(async (_tabId, event) => {
+      if ((event as { type?: string }).type !== 'capture:copy-now') return undefined;
+      await copyGate;
+      clipboard = report;
+      return { ok: true, copyConfirmed: true };
+    });
+    tabsGet.mockResolvedValue({ id: 9484, url: 'https://chatgpt.com/' } as Browser.tabs.Tab);
+    try {
+      await putRun(stored);
+      await putJob({
+        id, runId: stored.id, provider: 'chatgpt', tabId: 9484, state: 'queued', createdAt: Date.now(), attempts: 0,
+        domMarkdown: report, domCitations: [],
+      });
+      const drain = coordinatorTestHooks.processCaptureQueue();
+      await vi.waitFor(() => expect(platform.sendTabEvent).toHaveBeenCalledWith(
+        9484, expect.objectContaining({ type: 'capture:copy-now' }),
+      ));
+      const originalPut = IDBObjectStore.prototype.put;
+      const putSpy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+        if (this.name === 'jobs' && (value as CaptureJob).id === id) {
+          throw new DOMException('storage full', 'QuotaExceededError');
+        }
+        return originalPut.call(this, value, key);
+      });
+      try {
+        await expect(coordinatorTestHooks.handleRequest({
+          type: 'provider:end', runId: stored.id, provider: 'chatgpt',
+        }, {})).resolves.toMatchObject({ ok: false });
+      } finally { putSpy.mockRestore(); }
+
+      releaseCopy();
+      await drain;
+      expect(await getJob(id)).toBeUndefined();
+      expect(await getCapture(id)).toMatchObject({ captureMethod: 'copy_only', rawMarkdown: report });
+      expect((await getRun(stored.id))?.providerRuns.chatgpt?.status).toBe('complete');
+      expect(clipboard).toBe('private clipboard');
+    } finally {
+      releaseCopy();
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+      await deleteJob(id);
+    }
+  });
+
   it('links an already-persisted report before handling navigation to another conversation', async () => {
     const chatgpt = provider('chatgpt', 95, 'capturing');
     chatgpt.conversationKey = 'https://chatgpt.com/c/bound';

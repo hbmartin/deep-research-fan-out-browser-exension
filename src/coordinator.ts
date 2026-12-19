@@ -875,11 +875,18 @@ type CaptureTaskClaim =
   | { kind: 'link' }
   | { kind: 'work'; job: CaptureJob; providerRun: ProviderRun };
 
-async function claimCaptureTask(target: CaptureTaskTarget, leaseToken: string): Promise<CaptureTaskClaim> {
+async function claimCaptureTask(
+  target: CaptureTaskTarget,
+  leaseToken: string,
+  signal: AbortSignal,
+  supersede: boolean,
+): Promise<CaptureTaskClaim> {
   return withCaptureAndRunLock(target.runId, target.provider, async () => {
     const [capture, job, run] = await Promise.all([
       getCapture(target.id), getJob(target.id), getRun(target.runId),
     ]);
+    // A task cancelled while it waited for the lock must not leave a lease behind.
+    throwIfCaptureTaskCancelled(signal);
     const providerRun = run?.providerRuns[target.provider];
     if (capture && providerRun) return { kind: 'link' };
     if (!job) return { kind: 'none' };
@@ -897,7 +904,9 @@ async function claimCaptureTask(target: CaptureTaskTarget, leaseToken: string): 
       job.orphanedAt = undefined;
       jobChanged = true;
     }
-    if (!captureJobIsEligible(job, providerRun)) {
+    // A superseding task replaces whichever generation holds the lease.
+    const claimable = supersede && job.state === 'leased' ? { ...job, state: 'queued' as const } : job;
+    if (!captureJobIsEligible(claimable, providerRun)) {
       if (jobChanged) await putJob(job);
       return { kind: 'none' };
     }
@@ -1063,10 +1072,15 @@ async function handleCaptureTaskFailure(
   }
 }
 
-async function runCaptureTask(target: CaptureTaskTarget, leaseToken: string, signal: AbortSignal): Promise<void> {
+async function runCaptureTask(
+  target: CaptureTaskTarget,
+  leaseToken: string,
+  signal: AbortSignal,
+  supersede: boolean,
+): Promise<void> {
   const platform = createPlatform();
   throwIfCaptureTaskCancelled(signal);
-  const claim = await claimCaptureTask(target, leaseToken);
+  const claim = await claimCaptureTask(target, leaseToken, signal, supersede);
   throwIfCaptureTaskCancelled(signal);
   if (claim.kind === 'none') return;
   if (claim.kind === 'link') {
@@ -1129,8 +1143,16 @@ function abortActiveCaptureTask(id: string): void {
   if (generation) activeCaptureTaskControllers.get(`${id}\u0000${generation}`)?.abort();
 }
 
+/**
+ * Cancelled tasks give up their slot at once but still wind down: the clipboard
+ * lock must outlive the provider's copy so the user's clipboard can be restored.
+ */
+function occupiedCaptureSlots(): number {
+  return [...activeCaptureTaskControllers.values()].filter(({ signal }) => !signal.aborted).length;
+}
+
 function startPendingCaptureTasks(): void {
-  while (activeCaptureTasks.size < MAX_CONCURRENT_CAPTURE_TASKS) {
+  while (occupiedCaptureSlots() < MAX_CONCURRENT_CAPTURE_TASKS) {
     const next = [...pendingCaptureTasks].find(([id, pending]) => (
       pending.supersede || !activeCaptureTaskGenerations.has(id)
     ));
@@ -1144,7 +1166,7 @@ function startPendingCaptureTasks(): void {
     const schedulerEpoch = captureSchedulerEpoch;
     activeCaptureTaskGenerations.set(target.id, generation);
     activeCaptureTaskControllers.set(taskKey, controller);
-    const promise = runCaptureTask(target, generation, controller.signal)
+    const promise = runCaptureTask(target, generation, controller.signal, pending.supersede)
       .catch((error) => {
         if (!(error instanceof CaptureTaskCancelledError)) {
           failedCaptureTaskIds.add(target.id);
@@ -1176,7 +1198,7 @@ function scheduleCaptureTask(target: CaptureTaskTarget, supersede = false): void
 }
 
 async function processCaptureQueuePass(schedulerEpoch = captureSchedulerEpoch): Promise<void> {
-  if (activeCaptureTasks.size + pendingCaptureTasks.size >= MAX_CONCURRENT_CAPTURE_TASKS) return;
+  if (occupiedCaptureSlots() + pendingCaptureTasks.size >= MAX_CONCURRENT_CAPTURE_TASKS) return;
   let cursor: CaptureJobCursor | undefined;
   for (;;) {
     const job = await nextCaptureJob(cursor);
@@ -1186,7 +1208,7 @@ async function processCaptureQueuePass(schedulerEpoch = captureSchedulerEpoch): 
     if (failedCaptureTaskIds.has(job.id)
       || activeCaptureTaskGenerations.has(job.id) || pendingCaptureTasks.has(job.id)) continue;
     scheduleCaptureTask({ id: job.id, runId: job.runId, provider: job.provider });
-    if (activeCaptureTasks.size + pendingCaptureTasks.size >= MAX_CONCURRENT_CAPTURE_TASKS) return;
+    if (occupiedCaptureSlots() + pendingCaptureTasks.size >= MAX_CONCURRENT_CAPTURE_TASKS) return;
   }
 }
 
@@ -1508,7 +1530,6 @@ async function waitForBackgroundSettlements(): Promise<void> {
 
 async function markCaptureJobTabUnavailable(runId: string, provider: ProviderId): Promise<boolean> {
   const id = captureId(runId, provider);
-  abortActiveCaptureTask(id);
   return serializeCapture(id, async () => {
     const job = await getJob(id);
     if (!job || job.state === 'paused' || job.state === 'orphaned') return false;
@@ -1519,6 +1540,8 @@ async function markCaptureJobTabUnavailable(runId: string, provider: ProviderId)
     job.leasedAt = undefined;
     job.leaseToken = undefined;
     await putJob(job);
+    // Only cancel once the requeue is durable, or a failed write would lose both.
+    abortActiveCaptureTask(id);
     return true;
   });
 }
