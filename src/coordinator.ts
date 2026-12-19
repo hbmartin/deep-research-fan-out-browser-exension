@@ -26,6 +26,8 @@ const activeCaptureTasks = new Map<string, Promise<void>>();
 const activeCaptureTaskGenerations = new Map<string, string>();
 const activeCaptureTaskControllers = new Map<string, AbortController>();
 const pendingCaptureTasks = new Map<string, { target: CaptureTaskTarget; supersede: boolean }>();
+/** Jobs whose task threw. Scans skip them until the next reconciliation so they cannot hot-loop. */
+const failedCaptureTaskIds = new Set<string>();
 /** File saves have no upper bound, so capture slots and reconciliation never wait on these. */
 const backgroundSettlements = new Set<Promise<void>>();
 let reconcileWorkerRunning = false;
@@ -1142,11 +1144,10 @@ function startPendingCaptureTasks(): void {
     const schedulerEpoch = captureSchedulerEpoch;
     activeCaptureTaskGenerations.set(target.id, generation);
     activeCaptureTaskControllers.set(taskKey, controller);
-    let requestRescan = true;
     const promise = runCaptureTask(target, generation, controller.signal)
       .catch((error) => {
         if (!(error instanceof CaptureTaskCancelledError)) {
-          requestRescan = false;
+          failedCaptureTaskIds.add(target.id);
           console.error(`Capture task failed for ${target.provider}.`, error);
         }
       })
@@ -1158,7 +1159,7 @@ function startPendingCaptureTasks(): void {
         }
         if (schedulerEpoch === captureSchedulerEpoch) {
           startPendingCaptureTasks();
-          if (requestRescan) requestCaptureQueueScan();
+          requestCaptureQueueScan();
         }
       });
     activeCaptureTasks.set(taskKey, promise);
@@ -1166,8 +1167,10 @@ function startPendingCaptureTasks(): void {
 }
 
 function scheduleCaptureTask(target: CaptureTaskTarget, supersede = false): void {
-  if (supersede) abortActiveCaptureTask(target.id);
-  else if (activeCaptureTaskGenerations.has(target.id) || pendingCaptureTasks.has(target.id)) return;
+  if (supersede) {
+    abortActiveCaptureTask(target.id);
+    failedCaptureTaskIds.delete(target.id);
+  } else if (activeCaptureTaskGenerations.has(target.id) || pendingCaptureTasks.has(target.id)) return;
   pendingCaptureTasks.set(target.id, { target, supersede });
   startPendingCaptureTasks();
 }
@@ -1180,7 +1183,8 @@ async function processCaptureQueuePass(schedulerEpoch = captureSchedulerEpoch): 
     if (schedulerEpoch !== captureSchedulerEpoch) return;
     if (!job) return;
     cursor = { createdAt: job.createdAt, id: job.id };
-    if (activeCaptureTaskGenerations.has(job.id) || pendingCaptureTasks.has(job.id)) continue;
+    if (failedCaptureTaskIds.has(job.id)
+      || activeCaptureTaskGenerations.has(job.id) || pendingCaptureTasks.has(job.id)) continue;
     scheduleCaptureTask({ id: job.id, runId: job.runId, provider: job.provider });
     if (activeCaptureTasks.size + pendingCaptureTasks.size >= MAX_CONCURRENT_CAPTURE_TASKS) return;
   }
@@ -1287,6 +1291,7 @@ async function queueCapture(
     );
   }
   void broadcastRuns().catch((error) => console.error('Could not broadcast accepted capture.', error));
+  failedCaptureTaskIds.delete(id);
   requestCaptureQueueScan();
   return run;
 }
@@ -1735,6 +1740,7 @@ async function reconcileRuns(): Promise<void> {
         }
       }
     }
+    failedCaptureTaskIds.clear();
     requestCaptureQueueScan();
     await pruneExpiredRedirects().catch((error) => console.error('Could not prune expired redirects.', error));
     for (const snapshot of runs) {
@@ -1995,6 +2001,7 @@ export const coordinatorTestHooks = {
     activeCaptureTaskControllers.clear();
     pendingCaptureTasks.clear();
     backgroundSettlements.clear();
+    failedCaptureTaskIds.clear();
     contextMenuRegistrationTail = Promise.resolve();
   },
   getLastNonRunInteractionAt: () => lastNonRunInteractionAt,

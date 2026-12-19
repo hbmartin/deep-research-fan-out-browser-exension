@@ -842,6 +842,63 @@ describe('coordinator run guards', () => {
     }
   });
 
+  it('runs later captures when the oldest ones repeatedly fail to take their leases', async () => {
+    const storedRuns = [9471, 9472, 9473, 9474].map((tabId) => run({ chatgpt: provider('chatgpt', tabId, 'capturing') }));
+    const jobs = storedRuns.map((stored, index): CaptureJob => ({
+      id: `${stored.id}:chatgpt`, runId: stored.id, provider: 'chatgpt', tabId: 9471 + index,
+      state: 'queued', createdAt: index + 1, attempts: 0, tabUnavailable: true,
+      domMarkdown: `A verified report ${index} queued while storage is nearly full.`, domCitations: [],
+    }));
+    const failing = new Set([jobs[0]!.id, jobs[1]!.id]);
+    tabsGet.mockRejectedValue(new Error('No tab with that ID.'));
+    const originalPut = IDBObjectStore.prototype.put;
+    const leaseWrites = new Map<string, number>();
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      for (const stored of storedRuns) await putRun(stored);
+      for (const job of jobs) await putJob(job);
+      const putSpy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+        const job = value as CaptureJob;
+        if (this.name === 'jobs' && failing.has(job.id) && job.state === 'leased') {
+          leaseWrites.set(job.id, (leaseWrites.get(job.id) ?? 0) + 1);
+          throw new DOMException('storage full', 'QuotaExceededError');
+        }
+        return originalPut.call(this, value, key);
+      });
+      try {
+        // Hold both failing claims until the scan has filled every slot with them.
+        let releaseClaims!: () => void;
+        const claimGate = new Promise<void>((resolve) => { releaseClaims = resolve; });
+        const heldLocks = storedRuns.slice(0, 2).map((stored) => (
+          coordinatorTestHooks.serializeCapture(`${stored.id}:chatgpt`, () => claimGate)
+        ));
+        const drain = coordinatorTestHooks.processCaptureQueue();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(leaseWrites.size).toBe(0);
+        releaseClaims();
+        await Promise.all([...heldLocks, drain]);
+        for (const stored of storedRuns.slice(2)) {
+          expect((await getRun(stored.id))?.providerRuns.chatgpt?.status).toBe('complete');
+        }
+        expect([...leaseWrites.values()]).toEqual([1, 1]);
+
+        // Each alarm sweep grants a failed job exactly one more try.
+        await coordinatorTestHooks.sweepRuns();
+        await coordinatorTestHooks.waitForCaptureQueueIdle();
+        expect([...leaseWrites.values()]).toEqual([2, 2]);
+      } finally { putSpy.mockRestore(); }
+
+      await coordinatorTestHooks.sweepRuns();
+      await coordinatorTestHooks.waitForCaptureQueueIdle();
+      for (const stored of storedRuns) {
+        expect((await getRun(stored.id))?.providerRuns.chatgpt?.status).toBe('complete');
+      }
+    } finally {
+      consoleError.mockRestore();
+      for (const job of jobs) await deleteJob(job.id);
+    }
+  });
+
   it('releases capture locks during slow copy work and rejects the superseded lease commit', async () => {
     const stored = run({
       chatgpt: provider('chatgpt', 943, 'capturing'),
