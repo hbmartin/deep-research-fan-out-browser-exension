@@ -56,3 +56,30 @@ describe('offscreen platform lifecycle', () => {
     await vi.runAllTimersAsync();
   });
 });
+
+describe('download evidence', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  it.each([
+    ['complete', true, 'saved'],
+    ['complete', false, 'uncertain'],
+    ['in_progress', true, 'saving'],
+    ['interrupted', false, 'failed'],
+  ] as const)('maps the matching %s download with exists=%s to %s', async (state, exists, expected) => {
+    const search = vi.fn(async () => [{ id: 1, url: 'blob:exact', state, exists }]);
+    vi.stubGlobal('browser', { downloads: { search } });
+    const { createPlatform } = await import('../src/platform');
+    expect(await createPlatform().downloadState('blob:exact')).toBe(expected);
+    expect(search).toHaveBeenCalledWith({ url: 'blob:exact' });
+  });
+
+  it('rejects a reused download ID and identical filename with a different blob URL', async () => {
+    const search = vi.fn(async () => [{ id: 42, url: 'blob:other', filename: 'gemini.md', state: 'complete' }]);
+    vi.stubGlobal('browser', { downloads: { search } });
+    const { createPlatform } = await import('../src/platform');
+    expect(await createPlatform().downloadState('blob:exact', 42)).toBe('uncertain');
+  });
+});

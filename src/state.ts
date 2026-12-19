@@ -44,7 +44,9 @@ export function assertTransition(from: ProviderRunStatus, to: ProviderRunStatus)
 }
 
 export function deriveRunStatus(run: Run): RunStatus {
+  if (run.completedAt !== undefined) return 'complete';
   const providerRuns = Object.values(run.providerRuns);
+  if (providerRuns.some((item) => item.captureRecoveryInProgress)) return 'active';
   if (providerRuns.length > 0 && providerRuns.every((item) => isTerminalProviderStatus(item.status))) {
     return run.status === 'finalizing' ? 'finalizing' : 'complete';
   }

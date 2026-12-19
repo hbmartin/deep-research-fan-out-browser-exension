@@ -3,7 +3,7 @@ import 'fake-indexeddb/auto';
 import { openDB } from 'idb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ADAPTERS } from '../src/adapters';
-import { acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, deleteJob, getCapture, getJob, getRun, MAX_CAPTURE_ATTEMPTS, nextCaptureJob, ORPHAN_JOB_RETENTION_MS, putCapture, putJob, putRun } from '../src/db';
+import { commitCaptureJob, queueFailure, acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, deleteJob, getCapture, getJob, getRun, MAX_CAPTURE_ATTEMPTS, nextCaptureJob, ORPHAN_JOB_RETENTION_MS, putCapture, putJob, putRun } from '../src/db';
 import type { Capture, CaptureJob, ProviderId, ProviderRun, Run } from '../src/types';
 
 const platform = vi.hoisted(() => ({
@@ -11,6 +11,7 @@ const platform = vi.hoisted(() => ({
   openPanel: vi.fn(async () => undefined),
   readClipboard: vi.fn(async () => ''),
   writeClipboard: vi.fn(async (_text: string) => undefined),
+  downloadState: vi.fn(async () => 'saved' as const),
   downloadText: vi.fn<(...args: unknown[]) => Promise<number>>(),
   notify: vi.fn(async () => undefined),
   setBadge: vi.fn(async () => undefined),
@@ -29,7 +30,14 @@ const reportStorage = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/platform', () => ({
-  createPlatform: () => platform,
+  createPlatform: () => ({
+    ...platform,
+    downloadText: async (path: string, text: string, beforeStart: (url: string) => Promise<void>) => {
+      await beforeStart('blob:test/' + crypto.randomUUID());
+      return platform.downloadText(path, text);
+    },
+    downloadState: async () => 'saved',
+  }),
   handleOffscreenResponse: () => false,
   sendTabEvent: platform.sendTabEvent,
 }));
@@ -40,10 +48,19 @@ vi.mock('../src/report-storage', () => ({
   markReportDirectoryNeedsReconnect: reportStorage.markNeedsReconnect,
   markReportDirectoryWriteFailure: reportStorage.markWriteFailure,
   queryDirectoryPermission: async () => reportStorage.permission,
-  writeUniqueMarkdown: reportStorage.writeUniqueMarkdown,
+  writeUniqueMarkdown: async (handle: FileSystemDirectoryHandle, folder: string, filename: string, artifact: string,
+    beforeCreate: (path: string) => Promise<void>) => {
+    if (reportStorage.permission === 'granted') await beforeCreate(folder + '/' + filename);
+    return reportStorage.writeUniqueMarkdown(handle, folder, filename, artifact);
+  },
 }));
 
 import { coordinatorTestHooks } from '../src/coordinator';
+
+async function saveAgain(runId: string, provider: ProviderId) {
+  await coordinatorTestHooks.saves.change(runId, provider, 'save');
+  await coordinatorTestHooks.saves.idle();
+}
 
 function provider(id: ProviderId, tabId: number, status: ProviderRun['status']): ProviderRun {
   return { provider: id, tabId, status, submittedQuery: 'query', appendString: '', attempts: 0, degraded: false, adapterVersion: 'test' };
@@ -57,13 +74,13 @@ function run(providerRuns: Run['providerRuns'], status: Run['status'] = 'active'
 
 async function putLegacyJob(job: CaptureJob): Promise<void> {
   await getJob('__initialize__');
-  const database = await openDB('deep-research-fan-out', 3);
+  const database = await openDB('deep-research-fan-out', 4);
   try { await database.put('jobs', job); }
   finally { database.close(); }
 }
 
 async function getRawJob(id: string): Promise<unknown> {
-  const database = await openDB('deep-research-fan-out', 3);
+  const database = await openDB('deep-research-fan-out', 4);
   try { return await database.get('jobs', id); }
   finally { database.close(); }
 }
@@ -208,14 +225,15 @@ describe('coordinator run guards', () => {
     expect(updated?.providerRuns.claude?.statusDetail).toBe('still researching');
   });
 
-  it('downloads each provider once when finalization is called concurrently', async () => {
+  it('announces research once without backfilling files when finalization is called concurrently', async () => {
     const stored = run({ chatgpt: provider('chatgpt', 3, 'complete'), claude: provider('claude', 4, 'failed') });
     await putRun(stored);
     await Promise.all([
       coordinatorTestHooks.maybeFinalize(stored.id),
       coordinatorTestHooks.maybeFinalize(stored.id),
     ]);
-    expect(platform.downloadText).toHaveBeenCalledTimes(2);
+    expect(platform.downloadText).not.toHaveBeenCalled();
+    expect(platform.notify).toHaveBeenCalledTimes(1);
     const updated = await getRun(stored.id);
     expect(updated?.status).toBe('complete');
     expect(updated?.completedAt).toBeTypeOf('number');
@@ -230,7 +248,7 @@ describe('coordinator run guards', () => {
     };
     await putRun(stored);
     await coordinatorTestHooks.maybeFinalize(stored.id);
-    expect(platform.downloadText).toHaveBeenCalledTimes(1);
+    expect(platform.downloadText).not.toHaveBeenCalled();
     expect(await getRun(stored.id)).toMatchObject({ status: 'complete' });
   });
 
@@ -241,9 +259,9 @@ describe('coordinator run guards', () => {
     await coordinatorTestHooks.reconcileRuns();
     expect(await getRun(stored.id)).toMatchObject({ status: 'complete', completedAt: expect.any(Number) });
     const ownWrites = () => platform.downloadText.mock.calls.filter(([path]) => String(path).startsWith(`${stored.downloadFolder}/`));
-    expect(ownWrites()).toHaveLength(2);
+    expect(ownWrites()).toHaveLength(0);
     await coordinatorTestHooks.reconcileRuns();
-    expect(ownWrites()).toHaveLength(2);
+    expect(ownWrites()).toHaveLength(0);
   });
 
   it('finalizes simultaneous provider completions only once', async () => {
@@ -268,6 +286,7 @@ describe('coordinator run guards', () => {
     }, contentSender(61));
 
     expect(response.ok).toBe(true);
+    await coordinatorTestHooks.saves.idle();
     expect(platform.downloadText).toHaveBeenCalledTimes(1);
     expect(platform.downloadText.mock.calls[0]?.[0]).toBe(`${stored.downloadFolder}/FAILED-chatgpt.md`);
     expect((await getRun(stored.id))?.providerRuns.chatgpt?.saveReceipt).toMatchObject({ destination: 'downloads' });
@@ -278,7 +297,7 @@ describe('coordinator run guards', () => {
     const stored = run({ claude: provider('claude', 62, 'failed') });
     await putRun(stored);
 
-    await coordinatorTestHooks.saveProviderArtifact(stored.id, 'claude');
+    await saveAgain(stored.id, 'claude');
 
     expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledWith(
       reportStorage.config.handle, stored.reportFolder, 'FAILED-claude.md', expect.stringContaining('# Claude report unavailable'),
@@ -294,7 +313,7 @@ describe('coordinator run guards', () => {
     const stored = run({ chatgpt: provider('chatgpt', 621, 'failed') });
     await putRun(stored);
     reportStorage.writeUniqueMarkdown.mockImplementationOnce(async (_handle, folder, filename) => {
-      const raw = await openDB('deep-research-fan-out', 3);
+      const raw = await openDB('deep-research-fan-out', 4);
       await raw.delete('runs', stored.id);
       raw.close();
       return {
@@ -303,7 +322,8 @@ describe('coordinator run guards', () => {
       };
     });
 
-    await expect(coordinatorTestHooks.saveProviderArtifact(stored.id, 'chatgpt')).rejects.toThrow('Run not found');
+    await saveAgain(stored.id, 'chatgpt');
+    expect(await getRun(stored.id)).toBeUndefined();
 
     expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(1);
     expect(platform.downloadText).not.toHaveBeenCalled();
@@ -317,7 +337,7 @@ describe('coordinator run guards', () => {
     const stored = run({ gemini: provider('gemini', 63, 'failed') });
     await putRun(stored);
 
-    await coordinatorTestHooks.saveProviderArtifact(stored.id, 'gemini');
+    await saveAgain(stored.id, 'gemini');
 
     expect(reportStorage.writeUniqueMarkdown).not.toHaveBeenCalled();
     expect(platform.downloadText).toHaveBeenCalledWith(`${stored.downloadFolder}/FAILED-gemini.md`, expect.any(String));
@@ -328,20 +348,22 @@ describe('coordinator run guards', () => {
     });
   });
 
-  it('leaves a provider retryable when both the directory and Downloads fail', async () => {
+  it('does not start a second copy when the directory write may already have started', async () => {
     reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
     reportStorage.writeUniqueMarkdown.mockRejectedValueOnce(new Error('disk full'));
     platform.downloadText.mockRejectedValueOnce(new Error('downloads unavailable'));
     const stored = run({ grok: provider('grok', 64, 'failed') });
     await putRun(stored);
 
-    await expect(coordinatorTestHooks.saveProviderArtifact(stored.id, 'grok')).rejects.toThrow('downloads unavailable');
+    await saveAgain(stored.id, 'grok');
+    expect((await getRun(stored.id))?.providerRuns.grok?.delivery?.state).toBe('uncertain');
+    expect(platform.downloadText).not.toHaveBeenCalled();
     expect((await getRun(stored.id))?.providerRuns.grok?.saveReceipt).toBeUndefined();
     expect(reportStorage.markNeedsReconnect).not.toHaveBeenCalledWith(reportStorage.config, true);
     expect(reportStorage.markWriteFailure).toHaveBeenCalledWith(reportStorage.config);
   });
 
-  it('reports unsaved retryable providers in the run-complete notification', async () => {
+  it('counts available reports independently of file delivery in the research summary', async () => {
     reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
     reportStorage.writeUniqueMarkdown.mockRejectedValue(new Error('disk full'));
     platform.downloadText.mockRejectedValue(new Error('downloads unavailable'));
@@ -353,7 +375,7 @@ describe('coordinator run guards', () => {
     expect(await getRun(stored.id)).toMatchObject({ status: 'complete', providerRuns: { grok: { status: 'failed' } } });
     expect((await getRun(stored.id))?.providerRuns.grok?.saveReceipt).toBeUndefined();
     expect(platform.notify).toHaveBeenCalledWith(
-      `run:${stored.id}`, 'Research run complete', expect.stringMatching(/0 of 1 files saved.*Retry failed saves/),
+      `run:${stored.id}`, 'Research complete', expect.stringContaining('0 of 1 reports ready'),
     );
   });
 
@@ -367,9 +389,9 @@ describe('coordinator run guards', () => {
     reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
     await putRun(stored);
 
-    await expect(coordinatorTestHooks.saveProviderArtifact(stored.id, 'chatgpt')).resolves.toMatchObject({ saved: false });
+    await coordinatorTestHooks.maybeFinalize(stored.id);
     expect(reportStorage.writeUniqueMarkdown).not.toHaveBeenCalled();
-    await expect(coordinatorTestHooks.saveProviderArtifact(stored.id, 'chatgpt', true)).resolves.toMatchObject({ saved: true });
+    await saveAgain(stored.id, 'chatgpt');
     expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(1);
     expect((await getRun(stored.id))?.providerRuns.chatgpt?.saveReceipt?.destination).toBe('directory');
   });
@@ -378,12 +400,12 @@ describe('coordinator run guards', () => {
     const chatgpt = provider('chatgpt', 65, 'failed');
     const stored = run({ chatgpt });
     await putRun(stored);
-    await coordinatorTestHooks.saveProviderArtifact(stored.id, 'chatgpt');
+    await saveAgain(stored.id, 'chatgpt');
     const id = `${stored.id}:chatgpt`;
-    await putCapture(id, {
+    await commitCaptureJob({ id, runId: stored.id, provider: 'chatgpt', capture: {
       rawMarkdown: 'Late report', normalizedMarkdown: 'Late report', citations: [], captureMethod: 'copy_only',
       unplacedCitationCount: 0, capturedAt: 1, urlsResolved: 0, urlsUnresolved: 0,
-    });
+    } });
 
     await coordinatorTestHooks.completeProviderCapture(stored.id, 'chatgpt', id);
 
@@ -433,13 +455,15 @@ describe('coordinator run guards', () => {
       return { requestedRelativePath: `${folder}/${filename}`, actualRelativePath: `${folder}/${suffix}` };
     });
 
-    const firstSave = coordinatorTestHooks.saveProviderArtifact(stored.id, 'chatgpt');
+    const firstSave = saveAgain(stored.id, 'chatgpt');
     await vi.waitFor(() => expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(1));
     const revisedCapture: Capture = {
       rawMarkdown: 'Revised report', normalizedMarkdown: 'Revised report', citations: [], captureMethod: 'copy_only' as const,
       unplacedCitationCount: 0, capturedAt: 2, urlsResolved: 0, urlsUnresolved: 0,
     };
-    await putCapture(id, revisedCapture);
+    const revised = await commitCaptureJob({ id, runId: stored.id, provider: 'chatgpt', capture: revisedCapture });
+    if (revised.outcome !== 'committed') throw new Error('Capture missing');
+    revisedCapture.revision = revised.capture.revision;
     const attachment = coordinatorTestHooks.completeProviderCapture(stored.id, 'chatgpt', id);
     await vi.waitFor(async () => expect((await getRun(stored.id))?.providerRuns.chatgpt?.artifactRevision)
       .toBe(revisedCapture.revision));
@@ -739,7 +763,7 @@ describe('coordinator run guards', () => {
       for (const job of jobs) await putJob(job);
       const drain = coordinatorTestHooks.processCaptureQueue();
       await vi.waitFor(() => expect(releases).toHaveLength(2));
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(coordinatorTestHooks.occupiedCaptureSlots()).toBe(2);
       expect(releases).toHaveLength(2);
       releases[0]!();
       await vi.waitFor(() => expect(releases).toHaveLength(3));
@@ -783,8 +807,10 @@ describe('coordinator run guards', () => {
       await vi.waitFor(async () => expect(await getRun(storedRuns[2]!.id)).toMatchObject({
         status: 'complete', completedAt: expect.any(Number),
       }));
-      expect((await getRun(storedRuns[0]!.id))?.completedAt).toBeUndefined();
-      expect((await getRun(storedRuns[1]!.id))?.completedAt).toBeUndefined();
+      for (const blocked of storedRuns.slice(0, 2)) {
+        await vi.waitFor(() => expect(platform.downloadText.mock.calls.some(([path]) => String(path).includes(blocked.reportFolder))).toBe(true));
+        expect((await getRun(blocked.id))?.completedAt).toBeTypeOf('number');
+      }
       releaseSaves();
       await drain;
       for (const stored of storedRuns) {
@@ -812,12 +838,12 @@ describe('coordinator run guards', () => {
     });
     tabsGet.mockRejectedValue(new Error('No tab with that ID.'));
     try {
-      await putRun(blocked);
+      await putRun(blocked, recovering ? [] : [queueFailure(blocked, blocked.providerRuns.chatgpt!)]);
       await putRun(monitored);
       if (recovering) await putJob({
         id, runId: blocked.id, provider: 'chatgpt', tabId: 9461, state: 'paused',
         createdAt: Date.now(), attempts: 3, tabUnavailable: true,
-        domMarkdown: 'A paused report whose failure details are being saved slowly.', domCitations: [],
+        failurePending: true, domMarkdown: 'A paused report whose failure details are being saved slowly.', domCitations: [],
       });
       const sweeps = (async () => {
         for (let sweep = 0; sweep < 3; sweep += 1) await coordinatorTestHooks.sweepRuns();
@@ -828,13 +854,17 @@ describe('coordinator run guards', () => {
       ])).resolves.toBe('swept');
       expect(platform.downloadText).toHaveBeenCalledWith(`${blocked.downloadFolder}/FAILED-chatgpt.md`, expect.any(String));
       expect((await getRun(monitored.id))?.providerRuns.claude?.status).toBe('interrupted');
-      expect((await getRun(blocked.id))?.completedAt).toBeUndefined();
+      expect((await getRun(blocked.id))?.completedAt).toBeTypeOf('number');
 
       vi.mocked(browser.runtime.sendMessage).mockClear();
       releaseSave();
       await coordinatorTestHooks.waitForCaptureQueueIdle();
       expect(await getRun(blocked.id)).toMatchObject({ status: 'complete', completedAt: expect.any(Number) });
-      expect(browser.runtime.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'runs:changed' }));
+      expect(browser.runtime.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'runs:changed', runs: expect.arrayContaining([expect.objectContaining({
+          id: blocked.id, status: 'complete', completedAt: expect.any(Number),
+        })]),
+      }));
     } finally {
       releaseSave();
       await coordinatorTestHooks.waitForCaptureQueueIdle();
@@ -873,7 +903,7 @@ describe('coordinator run guards', () => {
           coordinatorTestHooks.serializeCapture(`${stored.id}:chatgpt`, () => claimGate)
         ));
         const drain = coordinatorTestHooks.processCaptureQueue();
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        await vi.waitFor(() => expect(coordinatorTestHooks.occupiedCaptureSlots()).toBe(2));
         expect(leaseWrites.size).toBe(0);
         releaseClaims();
         await Promise.all([...heldLocks, drain]);
@@ -1010,10 +1040,12 @@ describe('coordinator run guards', () => {
       });
       // Queue the tab removal, then the scan's claim, behind one held capture lock.
       const held = coordinatorTestHooks.serializeCapture(id, () => lockGate);
+      const firstTail = coordinatorTestHooks.captureTail(id);
       const removal = coordinatorTestHooks.interruptRemovedTab(9483);
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await vi.waitFor(() => expect(coordinatorTestHooks.captureTail(id)).not.toBe(firstTail));
+      const removalTail = coordinatorTestHooks.captureTail(id);
       const drain = coordinatorTestHooks.processCaptureQueue();
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await vi.waitFor(() => expect(coordinatorTestHooks.captureTail(id)).not.toBe(removalTail));
       releaseLock();
       await Promise.all([held, removal, drain]);
       await coordinatorTestHooks.waitForCaptureQueueIdle();
@@ -1096,7 +1128,7 @@ describe('coordinator run guards', () => {
 
     expect(await getJob(id)).toBeUndefined();
     expect((await getRun(stored.id))?.providerRuns.chatgpt).toMatchObject({ status: 'complete', captureId: id });
-    expect(platform.downloadText).toHaveBeenCalledWith(`${stored.downloadFolder}/chatgpt.md`, expect.any(String));
+    expect(platform.downloadText).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1403,6 +1435,7 @@ describe('coordinator run guards', () => {
     await expect(coordinatorTestHooks.handleRequest({
       type: 'provider:save', runId: stored.id, provider: 'chatgpt',
     }, {})).resolves.toMatchObject({ ok: true });
+    await coordinatorTestHooks.saves.idle();
     expect(platform.downloadText).toHaveBeenCalledWith(`${stored.downloadFolder}/FAILED-chatgpt.md`, expect.any(String));
   });
 
@@ -1454,7 +1487,7 @@ describe('coordinator run guards', () => {
       expect((await getRun(stored.id))?.providerRuns.chatgpt).toMatchObject({
         captureRecoveryPending: undefined, captureReviewPending: true,
       });
-      const database = await openDB('deep-research-fan-out', 3);
+      const database = await openDB('deep-research-fan-out', 4);
       expect(await database.get('jobs', id)).toMatchObject({ domMarkdown: report });
       database.close();
     } finally { await deleteJob(id); }
@@ -1804,7 +1837,7 @@ describe('coordinator run guards', () => {
     await coordinatorTestHooks.completeProviderCapture(stored.id, 'chatgpt', id);
 
     expect((await getRun(stored.id))?.providerRuns.chatgpt).toMatchObject({ status: 'complete', captureId: id, degraded: true });
-    expect(platform.downloadText).toHaveBeenCalledWith(`${stored.downloadFolder}/chatgpt.md`, expect.any(String));
+    expect(platform.downloadText).not.toHaveBeenCalled();
   });
 
   it('retains an orphaned verified capture job instead of deleting its report', async () => {
@@ -2790,7 +2823,7 @@ describe('coordinator run guards', () => {
       await heldCapture;
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(settled).toBe(false);
-      const database = await openDB('deep-research-fan-out', 3);
+      const database = await openDB('deep-research-fan-out', 4);
       expect(await database.get('jobs', id)).toBeDefined();
       database.close();
       releaseRun();
@@ -3129,11 +3162,10 @@ describe('coordinator run guards', () => {
     });
     await coordinatorTestHooks.reconcileRuns();
     expect((await getRun(stored.id))?.providerRuns.chatgpt).toMatchObject({
-      status: 'complete', captureId: id, saveReceipt: { destination: 'directory', actualRelativePath: `${stored.reportFolder}/chatgpt.md` },
+      status: 'complete', captureId: id,
     });
-    expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledWith(
-      reportStorage.config.handle, stored.reportFolder, 'chatgpt.md', expect.stringContaining('Recovered report'),
-    );
+    expect((await getRun(stored.id))?.providerRuns.chatgpt?.saveReceipt).toBeUndefined();
+    expect(reportStorage.writeUniqueMarkdown).not.toHaveBeenCalled();
     expect(platform.notify).toHaveBeenCalledWith(`complete:${stored.id}:chatgpt`, 'ChatGPT finished', expect.any(String));
     expect(platform.sendTabEvent).not.toHaveBeenCalledWith(925, expect.anything());
   });

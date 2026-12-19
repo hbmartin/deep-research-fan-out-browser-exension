@@ -114,17 +114,45 @@ export async function uniqueFilename(directory: FileSystemDirectoryHandle, reque
   }
 }
 
+// Serialize filename selection through creation only. A slow stream must not
+// prevent a different version from reserving its own filename.
+const reservations = new Map<string, Promise<void>>();
+
+async function reserveFile(
+  directory: FileSystemDirectoryHandle, folder: string, requested: string,
+  beforeCreate?: (path: string) => Promise<void>,
+) {
+  const key = `${folder}/${requested}`;
+  const previous = reservations.get(key);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  reservations.set(key, gate);
+  await previous;
+  try {
+    const filename = await uniqueFilename(directory, requested);
+    if (beforeCreate) {
+      await beforeCreate(`${folder}/${filename}`);
+      // A user or another process may have created the name during the DB commit.
+      if (await fileExists(directory, filename)) throw new Error('The chosen filename is now occupied.');
+    }
+    return { filename, file: await directory.getFileHandle(filename, { create: true }) };
+  } finally {
+    release();
+    if (reservations.get(key) === gate) reservations.delete(key);
+  }
+}
+
 export async function writeUniqueMarkdown(
   root: FileSystemDirectoryHandle,
   relativeFolder: string,
   requestedFilename: string,
   markdown: string,
+  beforeCreate?: (path: string) => Promise<void>,
 ): Promise<{ requestedRelativePath: string; actualRelativePath: string }> {
   const directory = await createNestedDirectory(root, relativeFolder);
-  const filename = await uniqueFilename(directory, requestedFilename);
+  const { filename, file } = await reserveFile(directory, relativeFolder, requestedFilename, beforeCreate);
   let writable: FileSystemWritableFileStream | undefined;
   try {
-    const file = await directory.getFileHandle(filename, { create: true });
     writable = await file.createWritable();
     await writable.write(markdown);
     await writable.close();

@@ -128,3 +128,33 @@ describe('chosen-folder report storage', () => {
     expect(classifyDirectoryError(new Error('disk full'))).toBe('write_failed');
   });
 });
+
+it('reserves separate names for simultaneous versions before creating either file', async () => {
+  const root = new MemoryDirectory() as unknown as FileSystemDirectoryHandle;
+  const paths: string[] = [];
+  const write = (text: string) => writeUniqueMarkdown(root, 'run', 'report.md', text, async (path) => {
+    paths.push(path);
+  });
+  await Promise.all([write('one'), write('two')]);
+  expect(paths).toEqual(['run/report.md', 'run/report (1).md']);
+  const folder = await root.getDirectoryHandle('run') as unknown as MemoryDirectory;
+  expect([...folder.files.values()]).toEqual(['one', 'two']);
+});
+
+it('does not create a file if recording the destination fails', async () => {
+  const root = new MemoryDirectory() as unknown as FileSystemDirectoryHandle;
+  await expect(writeUniqueMarkdown(root, 'run', 'report.md', 'one', async () => {
+    throw new Error('Could not persist');
+  })).rejects.toThrow('Could not persist');
+  const folder = await root.getDirectoryHandle('run') as unknown as MemoryDirectory;
+  expect(folder.files.size).toBe(0);
+});
+
+it('preserves a file created while the queue records its destination', async () => {
+  const root = new MemoryDirectory() as unknown as FileSystemDirectoryHandle;
+  const folder = await createNestedDirectory(root, 'run') as unknown as MemoryDirectory;
+  await expect(writeUniqueMarkdown(root, 'run', 'report.md', 'new report', async () => {
+    folder.files.set('report.md', 'existing report');
+  })).rejects.toThrow('occupied');
+  expect(folder.files.get('report.md')).toBe('existing report');
+});

@@ -1,12 +1,15 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { NAVIGATION_DEFERRAL_MS } from './durations';
 import { deriveRunStatus } from './state';
-import { PROVIDERS, isTerminalProviderStatus, type Capture, type CaptureJob, type ProviderId, type ProviderRun, type ReportDirectoryConfig, type Run, type RunId } from './types';
+import { PROVIDERS, isTerminalProviderStatus, type Capture, type CaptureJob, type ProviderId, type ProviderRun, type ReportDirectoryConfig, type Run, type RunId, type SaveJob } from './types';
+import type { DiagnosticEvent } from './diagnostics';
 
 interface ResearchDb extends DBSchema {
   runs: { key: string; value: Run; indexes: { 'by-created': number; 'by-status': string } };
   captures: { key: string; value: Capture };
   jobs: { key: string; value: CaptureJob; indexes: { 'by-created': number; 'by-state': string } };
+  saves: { key: string; value: SaveJob };
+  diagnostics: { key: number; value: DiagnosticEvent };
   redirects: { key: string; value: { wrapper: string; canonical: string; resolvedAt: number } };
   configuration: { key: string; value: ReportDirectoryConfig };
 }
@@ -81,6 +84,10 @@ function validProviderRun(value: unknown, provider: ProviderId): value is Provid
     && (value.captureRecoveryInProgress === undefined || typeof value.captureRecoveryInProgress === 'boolean')
     && (value.captureRecoveryReason === undefined || value.captureRecoveryReason === 'storage_failure')
     && (value.captureReviewPending === undefined || typeof value.captureReviewPending === 'boolean')
+    && (value.delivery === undefined || (record(value.delivery)
+      && typeof value.delivery.attemptId === 'string'
+      && ['queued', 'saving', 'saved', 'failed', 'uncertain', 'confirmed', 'dismissed'].includes(String(value.delivery.state))
+      && optionalString(value.delivery.path)))
     && validSaveReceipt(value.saveReceipt);
 }
 
@@ -106,6 +113,7 @@ function validCaptureJob(value: unknown): value is CaptureJob {
     && optionalNumber(value.orphanedAt)
     && optionalNumber(value.deferredAt)
     && optionalString(value.title)
+    && (value.failurePending === undefined || typeof value.failurePending === 'boolean')
     && (value.tabUnavailable === undefined || typeof value.tabUnavailable === 'boolean')
     && (value.deferredForNavigation === undefined || typeof value.deferredForNavigation === 'boolean')
     && (value.copyControlObserved === undefined || typeof value.copyControlObserved === 'boolean');
@@ -158,7 +166,7 @@ function normalizeCaptureJobRecord(value: unknown, expectedId?: string): Capture
     delete repaired.title;
     changed = true;
   }
-  for (const key of ['tabUnavailable', 'deferredForNavigation', 'copyControlObserved'] as const) {
+  for (const key of ['tabUnavailable', 'deferredForNavigation', 'copyControlObserved', 'failurePending'] as const) {
     if (repaired[key] !== undefined && typeof repaired[key] !== 'boolean') {
       delete repaired[key];
       changed = true;
@@ -255,10 +263,14 @@ function createJobStore(database: IDBPDatabase<ResearchDb>): void {
   jobs.createIndex('by-state', 'state');
 }
 
-function db(): Promise<IDBPDatabase<ResearchDb>> {
+export function db(): Promise<IDBPDatabase<ResearchDb>> {
   if (databasePromise) return databasePromise;
-  const opening = openDB<ResearchDb>('deep-research-fan-out', 3, {
+  const opening = openDB<ResearchDb>('deep-research-fan-out', 4, {
     upgrade(database, oldVersion) {
+      if (oldVersion < 4) {
+        database.createObjectStore('saves', { keyPath: 'id' });
+        database.createObjectStore('diagnostics', { autoIncrement: true });
+      }
       if (oldVersion < 1) {
         createRunStore(database);
         createJobStore(database);
@@ -288,10 +300,43 @@ function db(): Promise<IDBPDatabase<ResearchDb>> {
   return guarded;
 }
 
-export async function putRun(run: Run): Promise<void> {
+/** Caller holds the run lock. Commit the provider projection and queue mutation together. */
+export async function putRun(run: Run, saves: SaveJob[] = [], removeSave?: string): Promise<void> {
   if (!validRunRecord(run)) throw new Error('Cannot persist a malformed research run.');
-  await (await db()).put('runs', run);
+  const database = await db();
+  if (!saves.length && !removeSave) {
+    await database.put('runs', run);
+    return;
+  }
+  const tx = database.transaction(['runs', 'saves'], 'readwrite');
+  try {
+    await tx.objectStore('runs').put(run);
+    for (const save of saves) await tx.objectStore('saves').put(save);
+    if (removeSave) await tx.objectStore('saves').delete(removeSave);
+    await tx.done;
+  } catch (error) {
+    try { tx.abort(); } catch { /* Already aborted. */ }
+    await tx.done.catch(() => undefined);
+    throw error;
+  }
 }
+
+export function newSave(run: Run, item: ProviderRun): SaveJob {
+  const id = crypto.randomUUID();
+  item.artifactRevision ??= crypto.randomUUID();
+  item.delivery = { attemptId: id, state: 'queued' };
+  return {
+    id, runId: run.id, provider: item.provider, revision: item.artifactRevision,
+    captureId: item.captureId, createdAt: Date.now(),
+  };
+}
+
+export function queueFailure(run: Run, item: ProviderRun): SaveJob {
+  item.artifactRevision = undefined;
+  item.saveReceipt = undefined;
+  return newSave(run, item);
+}
+
 export async function getRun(id: RunId): Promise<Run | undefined> {
   const database = await db();
   const stored = await database.get('runs', id);
@@ -607,7 +652,7 @@ export async function normalizeCaptureRecovery(
   runId: RunId,
   provider: ProviderId,
 ): Promise<CaptureRecoveryNormalization> {
-  const transaction = (await db()).transaction(['runs', 'jobs', 'captures'], 'readwrite');
+  const transaction = (await db()).transaction(['runs', 'jobs', 'captures', 'saves'], 'readwrite');
   try {
     const [rawJob, captureKey, stored] = await Promise.all([
       transaction.objectStore('jobs').get(id),
@@ -618,6 +663,10 @@ export async function normalizeCaptureRecovery(
     const plan = planCaptureRecoveryNormalization(recovery, provider);
     if (plan.jobToStore) await transaction.objectStore('jobs').put(plan.jobToStore);
     if (plan.deleteStoredJob) await transaction.objectStore('jobs').delete(id);
+    if (plan.settlementRequired && plan.recovery.kind === 'usable_job' && plan.recovery.job.failurePending) {
+      const { run } = plan.recovery;
+      await transaction.objectStore('saves').add(queueFailure(run, run.providerRuns[provider]!));
+    }
     if (plan.runChanged && plan.recovery.kind !== 'missing_owner') {
       await transaction.objectStore('runs').put(plan.recovery.run);
     }
@@ -693,6 +742,7 @@ export async function scheduleCaptureRecovery(
     }
     const job = recovery.job;
     job.state = 'queued';
+    job.failurePending = undefined;
     job.tabUnavailable = true;
     job.leasedAt = undefined;
     job.leaseToken = undefined;
@@ -702,13 +752,15 @@ export async function scheduleCaptureRecovery(
     providerRun.captureRecoveryPending = undefined;
     providerRun.captureRecoveryInProgress = true;
     if (isStorageFailureRecovery(providerRun)) {
+      // An earlier failure file can still finish independently. Its events no longer
+      // describe the provider once recovery starts.
+      providerRun.delivery = undefined;
       providerRun.captureRecoveryReason = 'storage_failure';
       providerRun.status = 'capturing';
-      providerRun.completedAt = undefined;
-      run.completedAt = undefined;
-      run.status = deriveRunStatus(run);
+      if (run.completedAt === undefined) providerRun.completedAt = undefined;
       providerRun.statusDetail = 'Retrying retained report.';
     }
+    run.status = deriveRunStatus(run);
     await transaction.objectStore('jobs').put(job);
     await transaction.objectStore('runs').put(run);
     await transaction.done;
@@ -732,7 +784,7 @@ export async function commitCaptureJob(options: {
   expectedLeaseToken?: string;
   interruptForNavigation?: boolean;
 }): Promise<CaptureCommitResult> {
-  const transaction = (await db()).transaction(['runs', 'jobs', 'captures'], 'readwrite');
+  const transaction = (await db()).transaction(['runs', 'jobs', 'captures', 'saves'], 'readwrite');
   try {
     const [stored, rawJob, existingCapture] = await Promise.all([
       transaction.objectStore('runs').get(options.runId),
@@ -770,6 +822,9 @@ export async function commitCaptureJob(options: {
       await transaction.objectStore('captures').put(capture, options.id);
     }
     const revision = capture.revision!;
+    const newlyStored = options.capture !== undefined && (!existingCapture
+      || revision !== (existingCapture.revision ?? legacyCaptureRevision(existingCapture)));
+    if (providerRun.artifactRevision !== revision) providerRun.delivery = undefined;
     const legacyReceiptForSameCapture = providerRun.captureId === options.id
       && providerRun.artifactRevision === undefined
       && providerRun.saveReceipt !== undefined
@@ -794,12 +849,10 @@ export async function commitCaptureJob(options: {
       providerRun.statusDetail = undefined;
       providerRun.saveReceipt = undefined;
       providerRun.completedAt ??= Date.now();
-      run.completedAt = undefined;
       completed = true;
     } else if (isTerminalProviderStatus(providerRun.status)) {
       if (captureChanged && providerRun.saveReceipt) {
         providerRun.saveReceipt = undefined;
-        run.completedAt = undefined;
       }
     } else if (options.interruptForNavigation) {
       providerRun.status = 'interrupted';
@@ -812,6 +865,11 @@ export async function commitCaptureJob(options: {
       completed = true;
     }
     run.status = deriveRunStatus(run);
+    if (newlyStored) {
+      providerRun.copiedAt = undefined;
+      providerRun.saveReceipt = undefined;
+      await transaction.objectStore('saves').add(newSave(run, providerRun));
+    }
     if (rawJob !== undefined) await transaction.objectStore('jobs').delete(options.id);
     await transaction.objectStore('runs').put(run);
     await transaction.done;

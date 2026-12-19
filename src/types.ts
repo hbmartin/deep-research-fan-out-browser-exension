@@ -24,6 +24,33 @@ export type CaptureMethod = 'copy+dom' | 'copy_only' | 'dom_only';
 export type ArtifactSaveDestination = 'directory' | 'downloads';
 export type ArtifactSaveFallbackReason = 'permission_required' | 'directory_unavailable' | 'write_failed';
 
+export type DeliveryState = 'queued' | 'saving' | 'saved' | 'failed' | 'uncertain' | 'confirmed' | 'dismissed';
+
+/** Latest attempt displayed in history. Earlier successful receipts stay separate. */
+export interface FileDelivery {
+  attemptId: string;
+  state: DeliveryState;
+  destination?: ArtifactSaveDestination;
+  path?: string;
+}
+
+/** Only unfinished work lives here. Report bytes stay in the capture store. */
+export interface SaveJob {
+  id: string;
+  runId: RunId;
+  provider: ProviderId;
+  revision: string;
+  createdAt: number;
+  captureId?: string;
+  // Absence of a destination means no external write has been authorized yet.
+  destination?: ArtifactSaveDestination;
+  requestedRelativePath?: string;
+  actualRelativePath?: string;
+  fallbackReason?: ArtifactSaveFallbackReason;
+  downloadId?: number;
+  downloadUrl?: string;
+}
+
 export interface ArtifactSaveReceipt {
   destination: ArtifactSaveDestination;
   requestedRelativePath: string;
@@ -151,6 +178,7 @@ export interface ProviderRun {
   degraded: boolean;
   adapterVersion: string;
   saveReceipt?: ArtifactSaveReceipt;
+  delivery?: FileDelivery;
   copiedAt?: number;
   reconcileFailureCount?: number;
   /** The run-owned tab is temporarily on an auxiliary page for this provider. */
@@ -198,6 +226,8 @@ export interface CaptureJob {
   orphanedAt?: number;
   attempts: number;
   tabUnavailable?: boolean;
+  /** A new pause still needs its failure outcome committed. */
+  failurePending?: boolean;
   /** Clipboard capture waits until the run-owned conversation is visible again. */
   deferredForNavigation?: boolean;
   /** First navigation deferral, used for the bounded DOM fallback deadline. */

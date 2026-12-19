@@ -19,7 +19,8 @@ export interface BrowserPlatform {
   configurePanelAction(): Promise<void>;
   readClipboard(): Promise<string>;
   writeClipboard(text: string): Promise<void>;
-  downloadText(filename: string, text: string): Promise<number>;
+  downloadText(filename: string, text: string, beforeStart: (url: string) => Promise<void>): Promise<number>;
+  downloadState(url: string, id?: number): Promise<'saved' | 'saving' | 'failed' | 'uncertain'>;
   notify(id: string, title: string, message: string): Promise<void>;
   setBadge(text: string, color: string): Promise<void>;
 }
@@ -139,18 +140,31 @@ export function createPlatform(): BrowserPlatform {
       }
       execWriteClipboard(text);
     },
-    async downloadText(filename, text) {
+    async downloadState(url, id) {
+      // The unique blob URL ties a browser item to this write even if IDs change or
+      // the worker stopped before it could persist the number returned by download().
+      const byId = id === undefined ? [] : await browser.downloads.search({ id });
+      const items = byId.some((item) => item.url === url) ? byId : await browser.downloads.search({ url });
+      const matches = items.filter((item) => item.url === url);
+      if (matches.length !== 1) return 'uncertain';
+      const item = matches[0]!;
+      if (item.state === 'complete') return item.exists === false ? 'uncertain' : 'saved';
+      if (item.state === 'in_progress') return 'saving';
+      return item.state === 'interrupted' ? 'failed' : 'uncertain';
+    },
+    async downloadText(filename, text, beforeStart) {
       const url = api.offscreen
         ? await offscreenRequest({ type: 'download:blob-create', text })
         : URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
       try {
+        await beforeStart(url);
         const downloadId = await browser.downloads.download({ url, filename, saveAs: false, conflictAction: 'uniquify' });
         const cleanup = () => {
           if (api.offscreen) void offscreenRequest({ type: 'download:blob-revoke', url }).catch(() => undefined);
           else URL.revokeObjectURL(url);
         };
         const listener = (delta: Browser.downloads.DownloadDelta) => {
-          if (delta.id !== downloadId || !delta.state?.current) return;
+          if (delta.id !== downloadId || !['complete', 'interrupted'].includes(delta.state?.current ?? '')) return;
           browser.downloads.onChanged.removeListener(listener);
           cleanup();
         };

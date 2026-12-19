@@ -1,15 +1,16 @@
 import { ADAPTERS, classifyProviderPage, conversationKeysMatch, isProviderUrl, normalizeConversationKey, providerFromUrl, type ProviderPageIdentity } from './adapters';
 import { buildArtifact, buildCurrentResponseCopy } from './artifacts';
 import { reconcileCitations, tokenContainment, tokenSimilarity } from './citations';
-import { acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, CaptureJobReviewRequiredError, captureId, captureJobIsEligible, clearCaptureRecovery, commitCaptureJob, deleteJob, discardBlockedCaptureJob, getCapture, getJob, getRedirect, getRun, inspectCaptureJob, inspectCaptureRecovery, isUsableCaptureJobReport, listPausedCaptureJobIds, listRuns, MAX_CAPTURE_ATTEMPTS, nextCaptureJob, normalizeCaptureRecovery, orphanCaptureJob, ORPHAN_JOB_RETENTION_MS, pruneExpiredRedirects, putJob, putRedirect, putRun, scheduleCaptureRecovery, type CaptureJobCursor, type CaptureRecoveryInspection, type CaptureRecoveryNormalization } from './db';
+import { db, queueFailure, acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, CaptureJobReviewRequiredError, captureId, captureJobIsEligible, clearCaptureRecovery, commitCaptureJob, deleteJob, discardBlockedCaptureJob, getCapture, getJob, getRedirect, getRun, inspectCaptureJob, inspectCaptureRecovery, isUsableCaptureJobReport, listPausedCaptureJobIds, listRuns, MAX_CAPTURE_ATTEMPTS, nextCaptureJob, normalizeCaptureRecovery, orphanCaptureJob, ORPHAN_JOB_RETENTION_MS, pruneExpiredRedirects, putJob, putRedirect, putRun, scheduleCaptureRecovery, type CaptureJobCursor, type CaptureRecoveryInspection, type CaptureRecoveryNormalization } from './db';
 import { NAVIGATION_DEFERRAL_MS } from './durations';
 import type { ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot, RuntimeErrorCode, RuntimeRequest, RuntimeResponse } from './messages';
 import { createPlatform, handleOffscreenResponse, sendTabEvent, type BrowserPlatform } from './platform';
-import { classifyDirectoryError, getReportDirectoryConfig, markReportDirectoryNeedsReconnect, markReportDirectoryWriteFailure, queryDirectoryPermission, writeUniqueMarkdown } from './report-storage';
+import { errorKind, readDiagnostics, trace } from './diagnostics';
+import { createSaveQueue } from './save-queue';
 import { loadSettings } from './settings';
 import { normalizeResearchTrail } from './sources';
 import { canTransition, assertTransition, createDownloadFolder, createReportFolder, deriveRunStatus, isSetupProviderStatus, slugify } from './state';
-import { ATTENTION_PROVIDER_STATUSES, isTerminalProviderStatus, PROVIDERS, type ArtifactSaveFallbackReason, type ArtifactSaveReceipt, type Capture, type CaptureJob, type DomCitation, type ProviderId, type ProviderRun, type ProviderRunStatus, type ReportDirectoryConfig, type Run } from './types';
+import { ATTENTION_PROVIDER_STATUSES, isTerminalProviderStatus, PROVIDERS, type Capture, type CaptureJob, type DomCitation, type ProviderId, type ProviderRun, type ProviderRunStatus, type Run } from './types';
 
 const ALARM_NAME = 'reconcile-runs';
 const COPY_CURRENT_MENU_ID = 'copy-current-research-response';
@@ -34,10 +35,10 @@ let reconcileWorkerRunning = false;
 let lastNonRunInteractionAt = 0;
 const knownRunTabIds = new Set<number>();
 const expectedTabActivations = new Map<number, number>();
-const finalizingRunIds = new Set<string>();
 const runMutationTails = new Map<string, Promise<void>>();
 const captureMutationTails = new Map<string, Promise<void>>();
-const artifactSaveMutationTails = new Map<string, Promise<void>>();
+const saves = createSaveQueue(withRunLock, broadcastRuns);
+const broadcastTails = new Map<string, Promise<void>>();
 let browserSessionIdPromise: Promise<string> | undefined;
 let fallbackBrowserSessionId: string | undefined;
 
@@ -102,8 +103,13 @@ async function mutateStoredRun<T>(runId: string, mutation: (run: Run) => T): Pro
     const run = await getRun(runId);
     if (!run) throw new CoordinatorRequestError('Run not found.', 'run_not_found');
     const before = JSON.stringify(run);
+    const active = Object.values(run.providerRuns).filter((item) => !isTerminalProviderStatus(item.status));
     const value = mutation(run);
-    if (JSON.stringify(run) !== before) await putRun(run);
+    if (JSON.stringify(run) !== before) {
+      const failures = active.filter((item) => isTerminalProviderStatus(item.status) && !item.captureId)
+        .map((item) => queueFailure(run, item));
+      await putRun(run, failures);
+    }
     return { run, value };
   });
 }
@@ -253,16 +259,22 @@ function composeQuery(query: string, appendString: string): string {
   return appendString.trim() ? `${query}\n${appendString}` : query;
 }
 
-async function broadcastRuns(): Promise<void> {
-  const runs = await listRuns();
-  setKnownRunTabs(runs);
-  await browser.runtime.sendMessage({ type: 'runs:changed', runs }).catch(() => undefined);
-  await updateBadge(runs);
+async function broadcastRuns(previous?: Run[]): Promise<void> {
+  // Load inside the queue so an earlier snapshot can never overwrite a later one.
+  return serializeByKey(broadcastTails, 'panel', async () => {
+    const runs = await listRuns();
+    setKnownRunTabs(runs);
+    if (!previous || JSON.stringify(previous) !== JSON.stringify(runs)) {
+      await browser.runtime.sendMessage({ type: 'runs:changed', runs }).catch(() => undefined);
+    }
+    await updateBadge(runs);
+  }).catch((error) => trace('panel.failure', {}, error));
 }
 
 async function updateBadge(runs: Run[]): Promise<void> {
   const platform = createPlatform();
-  const attention = runs.flatMap((run) => Object.values(run.providerRuns)).filter((providerRun) => ATTENTION_PROVIDER_STATUSES.has(providerRun.status)).length;
+  const attention = runs.flatMap((run) => Object.values(run.providerRuns)).filter((item) =>
+    ATTENTION_PROVIDER_STATUSES.has(item.status) || item.delivery?.state === 'uncertain' || item.delivery?.state === 'failed').length;
   if (attention) return platform.setBadge(String(attention), '#b42318');
   const unread = runs.flatMap((run) => Object.values(run.providerRuns)).filter((providerRun) => providerRun.status === 'complete' && !providerRun.copiedAt).length;
   await platform.setBadge(unread ? String(unread) : '', '#475467');
@@ -442,38 +454,48 @@ async function mutateProvider(
       return run;
     }
     if (changed && (status === 'awaiting_user' || status === 'manual_required')) {
-      await createPlatform().notify(`attention:${runId}:${provider}`, `${ADAPTERS[provider].label} needs your input`, detail || 'Open the provider tab to continue.');
+      void createPlatform().notify(`attention:${runId}:${provider}`, `${ADAPTERS[provider].label} needs your input`, detail || 'Open the provider tab to continue.')
+        .catch((error) => trace('notification.failure', { runId, provider }, error));
     }
     if (changed) await broadcastRuns();
-  } catch (error) { console.error('Could not update UI after persisting provider state.', error); }
+  } catch (error) { trace('run.settlement_failed', { runId, provider }, error); }
   return run;
 }
 
-async function resolveCitationUrls(provider: ProviderId, citations: DomCitation[]): Promise<{ citations: DomCitation[]; resolved: number; unresolved: number }> {
+async function resolveCitationUrls(provider: ProviderId, citations: DomCitation[], signal?: AbortSignal): Promise<{ citations: DomCitation[]; resolved: number; unresolved: number }> {
   if (ADAPTERS[provider].urlResolution !== 'follow_redirect') return { citations, resolved: 0, unresolved: 0 };
   let resolved = 0;
   let unresolved = 0;
   const output: DomCitation[] = [];
   for (let index = 0; index < citations.length; index += 6) {
+    throwIfCaptureTaskCancelled(signal);
     const batch = citations.slice(index, index + 6);
     output.push(...await Promise.all(batch.map(async (citation) => {
       let parsed: URL;
       try { parsed = new URL(citation.url); } catch { return citation; }
       if (parsed.protocol !== 'https:' || parsed.hostname !== 'vertexaisearch.cloud.google.com') return citation;
       const cached = await getRedirect(citation.url).catch(() => undefined);
+      throwIfCaptureTaskCancelled(signal);
       if (cached) { resolved += 1; return { ...citation, url: cached }; }
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
+      const abort = () => controller.abort();
+      signal?.addEventListener('abort', abort, { once: true });
+      const timer = setTimeout(abort, 5000);
       try {
         const response = await fetch(citation.url, { redirect: 'follow', signal: controller.signal });
+        throwIfCaptureTaskCancelled(signal);
         if (!response.url || response.url === citation.url) throw new Error('Redirect did not resolve');
         await putRedirect(citation.url, response.url).catch(() => undefined);
         resolved += 1;
         return { ...citation, originalUrl: citation.url, url: response.url };
       } catch {
+        throwIfCaptureTaskCancelled(signal);
         unresolved += 1;
         return citation;
-      } finally { clearTimeout(timer); }
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+      }
     })));
   }
   return { citations: output, resolved, unresolved };
@@ -619,7 +641,7 @@ async function handleCopyCurrentContextMenu(info: Browser.contextMenus.OnClickDa
   }
   await createPlatform().notify(
     `copy-current:${tab!.id}`, `${ADAPTERS[provider!].label} response copied`, 'The current normalized response is on your clipboard.',
-  ).catch((error) => console.error('Could not show the Copy current success notification.', error));
+  ).catch((error) => console.error('Could not show the Copy current success notification.', errorKind(error)));
 }
 
 class CaptureTaskCancelledError extends Error {
@@ -751,7 +773,8 @@ async function clipboardCapture(
 
 async function persistCaptureJob(
   job: CaptureJob,
-  copied?: { text: string; restored: boolean },
+  copied: { text: string; restored: boolean } | undefined,
+  signal: AbortSignal,
 ): Promise<Capture> {
   const rawMarkdown = copied?.text || job.domMarkdown;
   const shortDomBacked = Boolean(job.copyControlObserved && job.domMarkdown.trim());
@@ -767,7 +790,8 @@ async function persistCaptureJob(
   let metadataDegraded = false;
   let captureMethod: Capture['captureMethod'] = copied ? (job.domCitations.length ? 'copy+dom' : 'copy_only') : 'dom_only';
   try {
-    const resolved = await resolveCitationUrls(job.provider, job.domCitations);
+    const resolved = await resolveCitationUrls(job.provider, job.domCitations, signal);
+    throwIfCaptureTaskCancelled(signal);
     const reconciled = reconcileCitations(rawMarkdown, resolved.citations, ADAPTERS[job.provider].citationMarkerStyle);
     normalizedMarkdown = reconciled.markdown;
     citations = reconciled.citations;
@@ -775,7 +799,9 @@ async function persistCaptureJob(
     urlsResolved = resolved.resolved;
     urlsUnresolved = resolved.unresolved;
   } catch (error) {
+    throwIfCaptureTaskCancelled(signal);
     if (!isUsableCaptureJobReport(job)) throw error;
+    trace('capture.degraded', job, error);
     // Malformed citation metadata must not destroy the already-verified
     // report. Keep its plain DOM text as a degraded, citation-free artifact.
     normalizedMarkdown = job.domMarkdown;
@@ -788,7 +814,7 @@ async function persistCaptureJob(
   }
   if (job.researchTrail && !metadataDegraded) {
     try { researchTrail = normalizeResearchTrail(job.researchTrail, citations); }
-    catch { metadataDegraded = true; }
+    catch (error) { metadataDegraded = true; trace('capture.degraded', job, error); }
   }
   const capture: Capture = {
     rawMarkdown: captureMethod === 'dom_only' && copied ? job.domMarkdown : rawMarkdown,
@@ -828,7 +854,7 @@ async function retryPausedCapture(runId: string, provider: ProviderId): Promise<
     throw new CoordinatorRequestError('Run not found.', 'run_not_found');
   }
   if (result.outcome === 'review_required') {
-    await broadcastRuns().catch((error) => console.error('Could not broadcast capture review state.', error));
+    await broadcastRuns();
     throw new CoordinatorRequestError(
       'A retained report needs review before capture recovery can continue.',
       'capture_review_required',
@@ -837,11 +863,12 @@ async function retryPausedCapture(runId: string, provider: ProviderId): Promise<
   }
   if (result.outcome === 'unavailable') {
     if (result.resumeRecommended) await resumeProviderAfterRecoveryRemoval(result.run, provider, true);
-    await broadcastRuns().catch((error) => console.error('Could not broadcast cleared capture recovery.', error));
+    await broadcastRuns();
     throw new CoordinatorRequestError('No retained report is available for capture retry.', 'invalid_transition');
   }
+  trace('capture.retry', { runId, provider });
   scheduleCaptureTask({ id, runId, provider }, true);
-  await broadcastRuns().catch((error) => console.error('Could not broadcast scheduled capture recovery.', error));
+  await broadcastRuns();
 }
 
 type OwnedProviderTabKind = 'original' | 'recoverable' | 'different_conversation' | 'external' | 'unavailable';
@@ -1011,6 +1038,7 @@ async function handleCaptureTaskFailure(
     }
     if (isUsableCaptureJobReport(job)) {
       job.state = 'paused';
+      job.failurePending = !isTerminalProviderStatus(providerRun.status);
       job.leasedAt = undefined;
       job.leaseToken = undefined;
       job.tabUnavailable = true;
@@ -1018,7 +1046,7 @@ async function handleCaptureTaskFailure(
       job.deferredAt = undefined;
       try { await putJob(job); }
       catch (pauseError) {
-        console.error('Could not pause the retained capture job.', pauseError);
+        trace('capture.pause_failed', { ...target, attemptId: leaseToken }, pauseError);
       }
       providerRun.captureReviewPending = undefined;
       providerRun.captureRecoveryInProgress = undefined;
@@ -1033,14 +1061,13 @@ async function handleCaptureTaskFailure(
         terminalized = true;
       }
       let runPersisted = true;
-      try { await putRun(run); }
+      try { await putRun(run, terminalized ? [queueFailure(run, providerRun)] : []); }
       catch (stateError) {
         runPersisted = false;
-        console.error('Could not persist the capture-storage failure.', stateError);
+        trace('capture.storage_failed', { ...target, attemptId: leaseToken }, stateError);
       }
       return { kind: 'paused', run, terminalized: terminalized && runPersisted } as const;
     }
-    await deleteJob(job.id);
     let terminalized = false;
     if (!isTerminalProviderStatus(providerRun.status)) {
       providerRun.status = navigatedAway ? 'interrupted' : 'failed';
@@ -1049,25 +1076,27 @@ async function handleCaptureTaskFailure(
         : error instanceof Error ? error.message : String(error);
       providerRun.completedAt ??= Date.now();
       run.status = deriveRunStatus(run);
-      await putRun(run);
+      await putRun(run, [queueFailure(run, providerRun)]);
       terminalized = true;
     }
+    await deleteJob(job.id);
     return { kind: 'failed', terminalized } as const;
   });
   if (outcome.kind === 'retry_later') {
-    console.error(`Capture job attempt failed for ${target.provider}; retaining its DOM fallback.`, error);
+    trace('capture.retry', { ...target, attemptId: leaseToken }, error);
     return;
   }
   if (outcome.kind === 'paused') {
+    trace('capture.pause', { ...target, attemptId: leaseToken }, error);
     if (outcome.terminalized) startSettlement(target.runId, target.provider);
-    await broadcastRuns().catch((broadcastError) => console.error('Could not broadcast the capture-storage failure.', broadcastError));
-    await createPlatform().notify(
+    await broadcastRuns();
+    void createPlatform().notify(
       `attention:${target.runId}:${target.provider}`,
       `${ADAPTERS[target.provider].label} report needs a retry`,
       'A verified report was retained, but capture storage failed. Retry the report from history.',
-    ).catch(() => undefined);
-    console.error(`Could not persist the verified ${target.provider} DOM report.`, error);
+    ).catch((error) => trace('notification.failure', target, error));
   } else if (outcome.kind === 'failed' && outcome.terminalized) {
+    trace('capture.failure', { ...target, attemptId: leaseToken }, error);
     startSettlement(target.runId, target.provider);
   }
 }
@@ -1087,6 +1116,7 @@ async function runCaptureTask(
     await completeProviderCapture(target.runId, target.provider, target.id);
     return;
   }
+  trace('capture.claim', { ...target, attemptId: leaseToken, attempt: claim.job.attempts + 1 });
   const page = claim.job.tabUnavailable
     ? { kind: 'unavailable' } as const
     : await classifyOwnedProviderTab(claim.providerRun);
@@ -1095,15 +1125,16 @@ async function runCaptureTask(
   throwIfCaptureTaskCancelled(signal);
   if (attempt.kind === 'stale' || attempt.kind === 'discarded') return;
   if (attempt.kind === 'deferred') {
-    if (attempt.notify) await platform.notify(
+    if (attempt.notify) void platform.notify(
       `attention:${target.runId}:${target.provider}`,
       `${ADAPTERS[target.provider].label} needs your input`,
       attempt.run.providerRuns[target.provider]!.statusDetail!,
-    ).catch(() => undefined);
+    ).catch((error) => trace('notification.failure', target, error));
+    await broadcastRuns();
     return;
   }
   if (attempt.broadcast) {
-    await broadcastRuns().catch((error) => console.error('Could not broadcast capture preparation.', error));
+    await broadcastRuns();
   }
   const guard: CaptureLeaseGuard = {
     signal,
@@ -1119,8 +1150,10 @@ async function runCaptureTask(
   try {
     await guard.assertCurrent();
     const copied = attempt.forceDomFallback ? undefined : await clipboardCapture(platform, attempt.job, guard);
+    if (!copied && !attempt.forceDomFallback) trace('capture.clipboard_fallback', { ...target, attemptId: leaseToken });
     await guard.assertCurrent();
-    const capture = await persistCaptureJob(attempt.job, copied);
+    const capture = await persistCaptureJob(attempt.job, copied, signal);
+    throwIfCaptureTaskCancelled(signal);
     const committed = await withCaptureAndRunLock(target.runId, target.provider, () => commitCaptureJob({
       id: target.id,
       runId: target.runId,
@@ -1130,7 +1163,12 @@ async function runCaptureTask(
       interruptForNavigation: attempt.navigatedAway,
     }));
     if (committed.outcome === 'committed') {
-      startSettlement(target.runId, target.provider, committed.completed);
+      trace('capture.commit', {
+        ...target, attemptId: leaseToken, elapsedMs: Date.now() - claim.job.createdAt, method: capture.captureMethod,
+      });
+      startSettlement(target.runId, target.provider, committed.completed || Boolean(claim.providerRun.captureRecoveryInProgress));
+    } else {
+      trace('capture.stale', { ...target, attemptId: leaseToken });
     }
   } catch (error) {
     if (error instanceof CaptureTaskCancelledError) return;
@@ -1168,9 +1206,9 @@ function startPendingCaptureTasks(): void {
     activeCaptureTaskControllers.set(taskKey, controller);
     const promise = runCaptureTask(target, generation, controller.signal, pending.supersede)
       .catch((error) => {
-        if (!(error instanceof CaptureTaskCancelledError)) {
+        if (!controller.signal.aborted && !(error instanceof CaptureTaskCancelledError)) {
           failedCaptureTaskIds.add(target.id);
-          console.error(`Capture task failed for ${target.provider}.`, error);
+          trace('capture.failure', { ...target, attemptId: generation }, error);
         }
       })
       .finally(() => {
@@ -1190,6 +1228,8 @@ function startPendingCaptureTasks(): void {
 
 function scheduleCaptureTask(target: CaptureTaskTarget, supersede = false): void {
   if (supersede) {
+    const previous = activeCaptureTaskGenerations.get(target.id);
+    if (previous) trace('capture.cancel', { ...target, attemptId: previous });
     abortActiveCaptureTask(target.id);
     failedCaptureTaskIds.delete(target.id);
   } else if (activeCaptureTaskGenerations.has(target.id) || pendingCaptureTasks.has(target.id)) return;
@@ -1224,7 +1264,7 @@ function requestCaptureQueueScan(): void {
   })();
   let tracked: Promise<void>;
   tracked = worker.catch((error) => {
-    console.error('Could not scan the capture queue.', error);
+    trace('capture.scan_failed', {}, error);
   }).finally(() => {
     if (schedulerEpoch !== captureSchedulerEpoch) return;
     if (captureScanPromise === tracked) captureScanPromise = undefined;
@@ -1242,7 +1282,7 @@ async function waitForCaptureQueueIdle(): Promise<void> {
     const work = [...activeCaptureTasks.values(), ...backgroundSettlements];
     if (work.length) await Promise.all(work);
     if (!captureScanPromise && activeCaptureTasks.size === 0 && backgroundSettlements.size === 0
-      && pendingCaptureTasks.size === 0 && !captureScanRequested) return;
+      && pendingCaptureTasks.size === 0 && !captureScanRequested) return saves.idle();
   }
 }
 
@@ -1305,234 +1345,91 @@ async function queueCapture(
     if (!(error instanceof CaptureJobReviewRequiredError)) throw error;
     const storedRun = await getRun(request.runId);
     const providerRun = storedRun?.providerRuns[request.provider];
-    await broadcastRuns().catch((broadcastError) => console.error('Could not broadcast capture review state.', broadcastError));
+    await broadcastRuns();
     throw new CoordinatorRequestError(
       error.message,
       'capture_review_required',
       providerRun ? providerSnapshot(providerRun) : undefined,
     );
   }
-  void broadcastRuns().catch((error) => console.error('Could not broadcast accepted capture.', error));
+  trace('capture.accept', { runId: request.runId, provider: request.provider });
+  void broadcastRuns();
   failedCaptureTaskIds.delete(id);
   requestCaptureQueueScan();
   return run;
 }
 
-interface ArtifactSaveResult {
-  saved: boolean;
-  receipt?: ArtifactSaveReceipt;
-}
-
-function failureArtifactRevision(providerRun: ProviderRun): string {
-  return `failure:${providerRun.status}:${providerRun.completedAt ?? 0}:${providerRun.statusDetail ?? ''}`;
-}
-
-async function commitArtifactReceipt(
-  runId: string,
-  provider: ProviderId,
-  revision: string,
-  receipt: ArtifactSaveReceipt,
-): Promise<boolean> {
-  return (await mutateStoredRun(runId, (storedRun) => {
-    const current = storedRun.providerRuns[provider];
-    if (!current || current.artifactRevision !== revision || !isTerminalProviderStatus(current.status)) return false;
-    current.saveReceipt = receipt;
+async function maybeFinalize(runId: string): Promise<boolean> {
+  const { run, value: finished } = await mutateStoredRun(runId, (current) => {
+    const providers = Object.values(current.providerRuns);
+    if (current.completedAt !== undefined || !providers.length
+      || providers.some((item) => !isTerminalProviderStatus(item.status) || item.captureRecoveryInProgress)) return false;
+    current.status = 'complete';
+    current.completedAt = Date.now();
     return true;
-  })).value;
-}
-
-async function saveProviderArtifact(runId: string, provider: ProviderId, force = false): Promise<ArtifactSaveResult> {
-  return serializeByKey(artifactSaveMutationTails, `${runId}:${provider}`, async () => {
-    for (let revisionAttempt = 0; revisionAttempt < 5; revisionAttempt += 1) {
-      let run = await getRun(runId);
-      let providerRun = run?.providerRuns[provider];
-      if (!run || !providerRun || !isTerminalProviderStatus(providerRun.status)) return { saved: false };
-      if (!force && providerRun.artifactRevision
-        && providerRun.saveReceipt?.artifactRevision === providerRun.artifactRevision) {
-        return { saved: false, receipt: providerRun.saveReceipt };
-      }
-
-      const capture = await getCapture(providerRun.captureId);
-      const revision = capture?.revision ?? failureArtifactRevision(providerRun);
-      if (providerRun.artifactRevision !== revision) {
-        const updated = await mutateStoredRun(runId, (storedRun) => {
-          const current = storedRun.providerRuns[provider];
-          if (!current || !isTerminalProviderStatus(current.status)) return;
-          current.artifactRevision = revision;
-          if (current.saveReceipt?.artifactRevision
-            && current.saveReceipt.artifactRevision !== revision) current.saveReceipt = undefined;
-        });
-        run = updated.run;
-        providerRun = run.providerRuns[provider];
-        if (!providerRun || !isTerminalProviderStatus(providerRun.status)) return { saved: false };
-      }
-      const filename = capture ? `${provider}.md` : `FAILED-${provider}.md`;
-      if (!force && providerRun.saveReceipt
-        && !providerRun.saveReceipt.artifactRevision) {
-        const migrated = { ...providerRun.saveReceipt, artifactRevision: revision };
-        if (await commitArtifactReceipt(runId, provider, revision, migrated)) {
-          return { saved: false, receipt: migrated };
-        }
-      }
-      const settings = await loadSettings();
-      const artifact = buildArtifact(run, providerRun, capture, { includeSourceSnippets: settings.includeSourceSnippets });
-      let fallbackReason: ArtifactSaveFallbackReason | undefined;
-      let directoryConfig: ReportDirectoryConfig | undefined;
-      try { directoryConfig = await getReportDirectoryConfig(); }
-      catch { fallbackReason = 'directory_unavailable'; }
-
-      if (directoryConfig) {
-        const permission = await queryDirectoryPermission(directoryConfig.handle);
-        if (permission === 'granted') {
-          let path: Awaited<ReturnType<typeof writeUniqueMarkdown>> | undefined;
-          try {
-            path = await writeUniqueMarkdown(directoryConfig.handle, run.reportFolder, filename, artifact);
-          } catch (error) {
-            fallbackReason = classifyDirectoryError(error);
-          }
-          if (path) {
-            const receipt: ArtifactSaveReceipt = {
-              destination: 'directory',
-              ...path,
-              savedAt: Date.now(),
-              artifactRevision: revision,
-            };
-            // Receipt persistence is intentionally outside the filesystem catch:
-            // a database failure must not cause a second Downloads copy.
-            if (await commitArtifactReceipt(runId, provider, revision, receipt)) {
-              await markReportDirectoryNeedsReconnect(directoryConfig, false).catch(() => undefined);
-              return { saved: true, receipt };
-            }
-            continue;
-          }
-        } else {
-          fallbackReason = 'permission_required';
-        }
-        if (fallbackReason === 'write_failed') {
-          await markReportDirectoryWriteFailure(directoryConfig).catch(() => undefined);
-        } else if (fallbackReason) {
-          await markReportDirectoryNeedsReconnect(directoryConfig, true).catch(() => undefined);
-        }
-      }
-
-      const requestedRelativePath = `${run.downloadFolder}/${filename}`;
-      const downloadId = await createPlatform().downloadText(requestedRelativePath, artifact);
-      const receipt: ArtifactSaveReceipt = {
-        destination: 'downloads',
-        requestedRelativePath,
-        savedAt: Date.now(),
-        downloadId,
-        artifactRevision: revision,
-        ...(fallbackReason ? { fallbackReason } : {}),
-      };
-      if (await commitArtifactReceipt(runId, provider, revision, receipt)) return { saved: true, receipt };
-    }
-    throw new Error(`Could not save a stable ${provider} artifact revision.`);
   });
+  if (!finished) return false;
+  trace('run.complete', { runId, elapsedMs: run.completedAt! - run.createdAt });
+  const providers = Object.values(run.providerRuns);
+  const ready = providers.filter((item) => item.captureId).length;
+  void createPlatform().notify(`run:${run.id}`, 'Research complete',
+    `${ready} of ${providers.length} reports ready to copy. Check file progress in history.`)
+    .catch((error) => trace('notification.failure', { runId }, error));
+  if (run.tabGroupId !== undefined && run.browserSessionId === await getBrowserSessionId()) {
+    void browser.tabGroups.update(run.tabGroupId, { collapsed: true }).catch(() => undefined);
+  }
+  return true;
 }
 
-/** Returns whether this call completed the run. */
-async function maybeFinalize(runId: string, skipSaveProviders: ReadonlySet<ProviderId> = new Set()): Promise<boolean> {
-  if (finalizingRunIds.has(runId)) return false;
-  finalizingRunIds.add(runId);
-  try {
-    if (!await getRun(runId)) return false;
-    const { run, value: shouldFinalize } = await mutateStoredRun(runId, (storedRun) => {
-      const providerRuns = Object.values(storedRun.providerRuns);
-      if (!providerRuns.length || !providerRuns.every((item) => isTerminalProviderStatus(item.status)) || storedRun.completedAt) return false;
-      storedRun.status = 'finalizing';
-      return true;
-    });
-    if (!shouldFinalize) return false;
-    const providerRuns = Object.values(run.providerRuns);
-    const failedSaves: string[] = [];
-    for (const provider of PROVIDERS) {
-      if (!run.providerRuns[provider]) continue;
-      if (skipSaveProviders.has(provider)) {
-        failedSaves.push(provider);
-        continue;
-      }
-      try { await saveProviderArtifact(run.id, provider); } catch { failedSaves.push(provider); }
+async function settleProvider(runId: string, provider: ProviderId, notifyComplete = false): Promise<void> {
+  const current = await getRun(runId);
+  const item = current?.providerRuns[provider];
+  if (!item) return;
+  if (item.delivery?.state === 'queued') {
+    trace('save.queued', { runId, provider, attemptId: item.delivery.attemptId });
+    void saves.schedule(item.delivery.attemptId);
+  }
+  if (isTerminalProviderStatus(item.status)) {
+    if (current.browserSessionId === await getBrowserSessionId()) {
+      void sendTabEvent(item.tabId, { type: 'content:stop', runId }).catch(() => undefined);
     }
-    const { run: completedRun } = await mutateStoredRun(run.id, (storedRun) => {
-      storedRun.status = 'complete';
-      storedRun.completedAt = Date.now();
-    });
-    if (completedRun.tabGroupId !== undefined) await browser.tabGroups.update(completedRun.tabGroupId, { collapsed: true }).catch(() => undefined);
-    await pruneExpiredRedirects().catch((error) => console.error('Could not prune expired redirects.', error));
-    const savedProviderRuns = Object.values(completedRun.providerRuns);
-    const count = savedProviderRuns.filter((item) => item.saveReceipt).length;
-    const fallbackCount = savedProviderRuns.filter((item) => item.saveReceipt?.fallbackReason).length;
-    const fallbackText = fallbackCount ? ` ${fallbackCount} used Downloads fallback.` : '';
-    const failureText = failedSaves.length ? ' Retry failed saves from history.' : '';
-    await createPlatform().notify(`run:${run.id}`, 'Research run complete', `${count} of ${providerRuns.length} files saved.${fallbackText}${failureText}`);
-    return true;
-  } catch (error) {
-    if (!(error instanceof CoordinatorRequestError && error.code === 'run_not_found')) throw error;
-    return false;
-  } finally {
-    finalizingRunIds.delete(runId);
+    if (notifyComplete && item.captureId) {
+      void createPlatform().notify(`complete:${runId}:${provider}`, `${ADAPTERS[provider].label} finished`,
+        'The normalized report is ready.').catch((error) => trace('notification.failure', { runId, provider }, error));
+    }
   }
+  try { await maybeFinalize(runId); }
+  finally { await broadcastRuns(); }
 }
 
-async function settleProvider(
-  runId: string,
-  provider: ProviderId,
-  notifyComplete = false,
-): Promise<void> {
-  const currentRun = await getRun(runId);
-  if (!currentRun) {
-    await broadcastRuns().catch(() => undefined);
-    return;
-  }
-  const stoppedProvider = currentRun.providerRuns[provider];
-  const browserSessionId = await getBrowserSessionId();
-  if (currentRun.browserSessionId === browserSessionId
-    && stoppedProvider && isTerminalProviderStatus(stoppedProvider.status)) {
-    await sendTabEvent(stoppedProvider.tabId, { type: 'content:stop', runId }).catch(() => undefined);
-  }
-  let saveFailed = false;
-  await saveProviderArtifact(runId, provider).catch((error) => {
-    saveFailed = true;
-    console.error(`Could not immediately save the ${provider} artifact.`, error);
-  });
-  if (notifyComplete) {
-    await createPlatform().notify(
-      `complete:${runId}:${provider}`,
-      `${ADAPTERS[provider].label} finished`,
-      'The normalized report is ready.',
-    ).catch(() => undefined);
-  }
-  await maybeFinalize(runId, saveFailed ? new Set([provider]) : undefined);
-  await broadcastRuns();
-}
-
-function trackSettlement(work: Promise<void>, failureMessage: string): void {
+function trackSettlement(work: Promise<void>, runId: string, provider?: ProviderId): void {
   const tracked: Promise<void> = work
-    .catch((error) => console.error(failureMessage, error))
+    .catch((error) => trace('run.settlement_failed', { runId, provider }, error))
     .finally(() => { backgroundSettlements.delete(tracked); });
   backgroundSettlements.add(tracked);
 }
 
 function startSettlement(runId: string, provider: ProviderId, notifyComplete = false): void {
-  trackSettlement(settleProvider(runId, provider, notifyComplete), `Could not settle ${provider}.`);
+  trackSettlement(settleProvider(runId, provider, notifyComplete), runId, provider);
 }
 
 function startFinalization(runId: string): void {
   trackSettlement((async () => {
     if (await maybeFinalize(runId)) await broadcastRuns();
-  })(), 'Could not finalize a research run.');
+  })(), runId);
 }
 
 async function waitForBackgroundSettlements(): Promise<void> {
   while (backgroundSettlements.size) await Promise.all(backgroundSettlements);
+  await saves.idle();
 }
 
-async function markCaptureJobTabUnavailable(runId: string, provider: ProviderId): Promise<boolean> {
+async function markCaptureJobTabUnavailable(runId: string, provider: ProviderId, explicitEnd = false): Promise<boolean> {
   const id = captureId(runId, provider);
   return serializeCapture(id, async () => {
     const job = await getJob(id);
     if (!job || job.state === 'paused' || job.state === 'orphaned') return false;
+    if (!explicitEnd && job.tabUnavailable && !job.deferredForNavigation) return true;
     job.tabUnavailable = true;
     job.deferredForNavigation = undefined;
     job.deferredAt = undefined;
@@ -1541,7 +1438,8 @@ async function markCaptureJobTabUnavailable(runId: string, provider: ProviderId)
     job.leaseToken = undefined;
     await putJob(job);
     // Only cancel once the requeue is durable, or a failed write would lose both.
-    abortActiveCaptureTask(id);
+    trace('capture.requeue', { runId, provider });
+    if (explicitEnd || !failedCaptureTaskIds.has(id)) scheduleCaptureTask({ id, runId, provider }, true);
     return true;
   });
 }
@@ -1574,9 +1472,8 @@ async function endProvider(runId: string, provider: ProviderId, allowFinished = 
     if (allowFinished) return;
     throw new CoordinatorRequestError('Provider run has ended.', 'provider_terminal', providerSnapshot(existingProvider));
   }
-  if (currentSession) await sendTabEvent(existingProvider.tabId, { type: 'content:stop', runId }).catch(() => undefined);
-  if (await markCaptureJobTabUnavailable(runId, provider)) {
-    scheduleCaptureTask({ id: captureId(runId, provider), runId, provider }, true);
+  if (await markCaptureJobTabUnavailable(runId, provider, true)) {
+    if (currentSession) void sendTabEvent(existingProvider.tabId, { type: 'content:stop', runId }).catch(() => undefined);
     requestCaptureQueueScan();
     return;
   }
@@ -1636,7 +1533,6 @@ async function resumeProviderAfterRecoveryRemoval(
       current.status = 'capturing';
       current.statusDetail = 'Retained report recovery was cleared; monitoring resumed.';
       current.completedAt = undefined;
-      storedRun.completedAt = undefined;
       storedRun.status = deriveRunStatus(storedRun);
       return true;
     });
@@ -1658,7 +1554,7 @@ async function reconcileCaptureRecoveryRecords(
     recovery = await withCaptureAndRunLock(runId, provider, () => normalizeCaptureRecovery(id, runId, provider));
   }
   if (recovery.kind === 'saved_capture') {
-    scheduleCaptureTask({ id, runId, provider }, true);
+    if (!failedCaptureTaskIds.has(id)) scheduleCaptureTask({ id, runId, provider });
     return { changed: 'changed' in recovery ? recovery.changed : false };
   }
   if ('settlementRequired' in recovery && recovery.settlementRequired) startSettlement(runId, provider);
@@ -1672,7 +1568,9 @@ async function reconcileCaptureRecoveryRecords(
 async function reconcileRuns(): Promise<void> {
   if (reconcileWorkerRunning) return;
   reconcileWorkerRunning = true;
+  failedCaptureTaskIds.clear();
   try {
+    await saves.resume().catch((error) => trace('save.worker_failed', {}, error));
     const browserSessionId = await getBrowserSessionId();
     const pendingRuns = await listRuns();
     const pausedJobIds = new Set(await listPausedCaptureJobIds());
@@ -1686,94 +1584,95 @@ async function reconcileRuns(): Promise<void> {
           const result = await reconcileCaptureRecoveryRecords(snapshot.id, providerRun.provider);
           recoveryChanged ||= result.changed;
         }
-        catch (error) { console.error('Could not reconcile retained capture state.', error); }
+        catch (error) { trace('sweep.failure', { runId: snapshot.id, provider: providerRun.provider }, error); }
       }
     }
     if (recoveryChanged) {
-      await broadcastRuns().catch((error) => console.error('Could not broadcast reconciled capture recovery.', error));
+      await broadcastRuns();
     }
     const runs = await listRuns();
     setKnownRunTabs(runs);
-    for (const snapshot of runs.filter((item) => item.status !== 'complete' || item.completedAt === undefined)) {
-      if (snapshot.browserSessionId !== browserSessionId) {
-        for (const providerRun of Object.values(snapshot.providerRuns)) {
-          if (isTerminalProviderStatus(providerRun.status)) continue;
-          const id = captureId(snapshot.id, providerRun.provider);
-          const recovery = await inspectCaptureRecovery(id, snapshot.id, providerRun.provider);
-          if (recovery.kind === 'saved_capture') {
-            scheduleCaptureTask({ id, runId: snapshot.id, provider: providerRun.provider }, true);
+    for (const snapshot of runs) {
+      for (const providerRun of Object.values(snapshot.providerRuns)) {
+        if (isTerminalProviderStatus(providerRun.status) || providerRun.captureRecoveryInProgress
+          || (providerRun.captureReviewPending && snapshot.browserSessionId === browserSessionId)) continue;
+        try {
+          if (snapshot.browserSessionId !== browserSessionId) {
+            const id = captureId(snapshot.id, providerRun.provider);
+            const recovery = await inspectCaptureRecovery(id, snapshot.id, providerRun.provider);
+            if (recovery.kind === 'saved_capture') {
+              if (!failedCaptureTaskIds.has(id)) scheduleCaptureTask({ id, runId: snapshot.id, provider: providerRun.provider });
+              continue;
+            }
+            const captureQueued = await markCaptureJobTabUnavailable(snapshot.id, providerRun.provider);
+            const { run: reconciledRun } = await mutateStoredRun(snapshot.id, (storedRun) => {
+              const currentProviderRun = storedRun.providerRuns[providerRun.provider];
+              if (!currentProviderRun || isTerminalProviderStatus(currentProviderRun.status)) return;
+              if (captureQueued) {
+                currentProviderRun.status = 'capturing';
+                currentProviderRun.statusDetail = 'Saving a detected report after browser restart.';
+                currentProviderRun.completedAt = undefined;
+              } else {
+                currentProviderRun.status = 'interrupted';
+                currentProviderRun.statusDetail = 'Browser restarted before completion.';
+                currentProviderRun.completedAt ??= Date.now();
+              }
+              storedRun.status = deriveRunStatus(storedRun);
+            });
+            if (isTerminalProviderStatus(reconciledRun.providerRuns[providerRun.provider]!.status)) {
+              startSettlement(snapshot.id, providerRun.provider);
+            }
             continue;
           }
-          const captureQueued = await markCaptureJobTabUnavailable(snapshot.id, providerRun.provider);
-          const { run: reconciledRun } = await mutateStoredRun(snapshot.id, (storedRun) => {
-            const currentProviderRun = storedRun.providerRuns[providerRun.provider];
-            if (!currentProviderRun || isTerminalProviderStatus(currentProviderRun.status)) return;
-            if (captureQueued) {
-              currentProviderRun.status = 'capturing';
-              currentProviderRun.statusDetail = 'Saving a detected report after browser restart.';
-              currentProviderRun.completedAt = undefined;
-            } else {
-              currentProviderRun.status = 'interrupted';
-              currentProviderRun.statusDetail = 'Browser restarted before completion.';
-              currentProviderRun.completedAt ??= Date.now();
-            }
-            storedRun.status = deriveRunStatus(storedRun);
-          });
-          if (isTerminalProviderStatus(reconciledRun.providerRuns[providerRun.provider]!.status)) {
+          const page = await classifyOwnedProviderTab(providerRun);
+          const providerPage = page.kind === 'original';
+          const valid = providerPage || page.kind === 'recoverable';
+          if (page.kind === 'recoverable' && providerRun.detachedAt === undefined) {
+            await mutateStoredRun(snapshot.id, (storedRun) => {
+              const current = storedRun.providerRuns[providerRun.provider];
+              if (!current || isTerminalProviderStatus(current.status)) return;
+              assertTransition(current.status, 'manual_required');
+              rememberDetachedSetupPhase(current);
+              current.status = 'manual_required';
+              current.statusDetail = `Return to the original ${ADAPTERS[providerRun.provider].label} conversation to continue monitoring.`;
+              current.detachedAt = Date.now();
+              storedRun.status = deriveRunStatus(storedRun);
+            });
+          }
+          if (!valid && page.kind === 'unavailable'
+            && await markCaptureJobTabUnavailable(snapshot.id, providerRun.provider)) continue;
+          if (page.kind === 'different_conversation' || page.kind === 'external') {
+            await unblockNavigationDeferredCapture(snapshot.id, providerRun.provider);
+          }
+          const checkedRun = await recordReconcileCheck(snapshot.id, providerRun.provider, valid);
+          const checkedProviderRun = checkedRun.providerRuns[providerRun.provider];
+          if (checkedProviderRun && isTerminalProviderStatus(checkedProviderRun.status)) {
             startSettlement(snapshot.id, providerRun.provider);
           }
-        }
-        continue;
-      }
-      for (const providerRun of Object.values(snapshot.providerRuns)) {
-        if (isTerminalProviderStatus(providerRun.status)) continue;
-        if (providerRun.captureReviewPending || providerRun.captureRecoveryInProgress) continue;
-        const page = await classifyOwnedProviderTab(providerRun);
-        const providerPage = page.kind === 'original';
-        const valid = providerPage || page.kind === 'recoverable';
-        if (page.kind === 'recoverable' && providerRun.detachedAt === undefined) {
-          await mutateStoredRun(snapshot.id, (storedRun) => {
-            const current = storedRun.providerRuns[providerRun.provider];
-            if (!current || isTerminalProviderStatus(current.status)) return;
-            assertTransition(current.status, 'manual_required');
-            rememberDetachedSetupPhase(current);
-            current.status = 'manual_required';
-            current.statusDetail = `Return to the original ${ADAPTERS[providerRun.provider].label} conversation to continue monitoring.`;
-            current.detachedAt = Date.now();
-            storedRun.status = deriveRunStatus(storedRun);
-          });
-        }
-        if (!valid && page.kind === 'unavailable'
-          && await markCaptureJobTabUnavailable(snapshot.id, providerRun.provider)) continue;
-        if (page.kind === 'different_conversation' || page.kind === 'external') {
-          await unblockNavigationDeferredCapture(snapshot.id, providerRun.provider);
-        }
-        const checkedRun = await recordReconcileCheck(snapshot.id, providerRun.provider, valid);
-        const checkedProviderRun = checkedRun.providerRuns[providerRun.provider];
-        if (checkedProviderRun && isTerminalProviderStatus(checkedProviderRun.status)) {
-          startSettlement(snapshot.id, providerRun.provider);
-        }
-        if (providerPage && checkedProviderRun && !isTerminalProviderStatus(checkedProviderRun.status)) {
-          let currentRun = checkedRun;
-          if (checkedProviderRun.detachedAt !== undefined) {
-            currentRun = await restoreDetachedSetupPhase(snapshot.id, providerRun.provider);
+          if (providerPage && checkedProviderRun && !isTerminalProviderStatus(checkedProviderRun.status)) {
+            let currentRun = checkedRun;
+            if (checkedProviderRun.detachedAt !== undefined) {
+              currentRun = await restoreDetachedSetupPhase(snapshot.id, providerRun.provider);
+            }
+            await unblockNavigationDeferredCapture(snapshot.id, providerRun.provider);
+            await startContent(currentRun, providerRun.provider, shouldResumeContentOnly(currentRun.providerRuns[providerRun.provider]!.status));
           }
-          await unblockNavigationDeferredCapture(snapshot.id, providerRun.provider);
-          await startContent(currentRun, providerRun.provider, shouldResumeContentOnly(currentRun.providerRuns[providerRun.provider]!.status));
+        } catch (error) {
+          trace('sweep.failure', { runId: snapshot.id, provider: providerRun.provider }, error);
         }
       }
     }
-    failedCaptureTaskIds.clear();
-    requestCaptureQueueScan();
-    await pruneExpiredRedirects().catch((error) => console.error('Could not prune expired redirects.', error));
+    await pruneExpiredRedirects().catch((error) => console.error('Could not prune expired redirects.', errorKind(error)));
     for (const snapshot of runs) {
-      const latest = await getRun(snapshot.id);
-      if (latest && latest.completedAt === undefined) startFinalization(latest.id);
+      if (snapshot.completedAt === undefined && Object.values(snapshot.providerRuns).every((item) => isTerminalProviderStatus(item.status))) {
+        startFinalization(snapshot.id);
+      }
     }
-    const latestRuns = await listRuns();
-    if (JSON.stringify(latestRuns) !== JSON.stringify(runs)) await broadcastRuns();
-    else await updateBadge(latestRuns);
+    await broadcastRuns(runs);
+  } catch (error) {
+    trace('sweep.failure', {}, error);
   } finally {
+    requestCaptureQueueScan();
     reconcileWorkerRunning = false;
   }
 }
@@ -1787,9 +1686,6 @@ async function interruptRemovedTab(tabId: number): Promise<void> {
   for (const match of matches) {
     if (await markCaptureJobTabUnavailable(match.runId, match.provider)) {
       changed = true;
-      scheduleCaptureTask({
-        id: captureId(match.runId, match.provider), runId: match.runId, provider: match.provider,
-      }, true);
       continue;
     }
     const { value: interrupted } = await mutateStoredRun(match.runId, (storedRun) => {
@@ -1871,11 +1767,16 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
         });
         return { ok: true };
       }
-      case 'provider:save': {
-        const run = await getRun(message.runId);
-        if (!run) throw new Error('Run not found.');
-        await saveProviderArtifact(run.id, message.provider, true); await broadcastRuns(); return { ok: true };
-      }
+      case 'provider:save':
+        await saves.change(message.runId, message.provider, 'save', message.attemptId);
+        return { ok: true };
+      case 'provider:resolve-save':
+        await saves.change(message.runId, message.provider, message.action, message.attemptId);
+        return { ok: true };
+      case 'diagnostics:read': return { ok: true, diagnostics: await readDiagnostics() };
+      case 'diagnostics:clear':
+        await (await db()).clear('diagnostics');
+        return { ok: true };
       case 'provider:retry-capture': {
         await retryPausedCapture(message.runId, message.provider);
         return { ok: true };
@@ -1893,11 +1794,11 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
         ));
         if (discarded.outcome === 'state_changed') {
           await reconcileCaptureRecoveryRecords(message.runId, message.provider);
-          await broadcastRuns().catch((error) => console.error('Could not broadcast reconciled capture review.', error));
+          await broadcastRuns();
           return { ok: true };
         }
         await resumeProviderAfterRecoveryRemoval(discarded.run, message.provider, discarded.resumeRecommended);
-        await broadcastRuns().catch((error) => console.error('Could not broadcast discarded capture review.', error));
+        await broadcastRuns();
         return { ok: true };
       }
       case 'content:hello': {
@@ -1939,7 +1840,12 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
       case 'download:blob-revoke':
       case 'capture:offscreen-result': return { ok: true };
     }
-  } catch (error) { return errorResponse(error); }
+  } catch (error) {
+    if ('runId' in message && 'provider' in message && !(error instanceof CoordinatorRequestError)) {
+      trace('request.failure', { runId: message.runId, provider: message.provider }, error);
+    }
+    return errorResponse(error);
+  }
 }
 
 export function startCoordinator(): void {
@@ -1948,6 +1854,9 @@ export function startCoordinator(): void {
   void platform.configurePanelAction();
   void registerCopyCurrentContextMenu();
   browser.runtime.onInstalled.addListener(() => { void registerCopyCurrentContextMenu(); });
+  browser.downloads.onChanged.addListener((delta) => {
+    if (delta.state?.current) void saves.resume(delta.id).catch((error) => trace('save.worker_failed', {}, error));
+  });
   browser.runtime.onStartup.addListener(() => { void reconcileRuns(); });
   browser.alarms.onAlarm.addListener((alarm) => { if (alarm.name === ALARM_NAME) void reconcileRuns(); });
   browser.runtime.onMessage.addListener((message: RuntimeRequest, sender) => handleRequest(message, sender));
@@ -1959,6 +1868,10 @@ export function startCoordinator(): void {
   action.onClicked.addListener((tab) => { void platform.openPanel(tab.windowId); });
   browser.contextMenus.onClicked.addListener((info, tab) => { void handleCopyCurrentContextMenu(info, tab); });
   browser.notifications.onClicked.addListener((id) => {
+    if (id.startsWith('file:')) {
+      void platform.openPanel(browser.windows.WINDOW_ID_CURRENT).catch(() => undefined);
+      return;
+    }
     const parts = id.split(':');
     if ((parts[0] === 'attention' || parts[0] === 'complete') && parts.length === 3) {
       void handleRequest({ type: 'provider:focus', runId: parts[1]!, provider: parts[2] as ProviderId }, {} as Browser.runtime.MessageSender);
@@ -1980,6 +1893,8 @@ export const coordinatorTestHooks = {
   withRunLock,
   withCaptureAndRunLock,
   withClipboardLock,
+  captureTail: (id: string) => captureMutationTails.get(id),
+  occupiedCaptureSlots,
   mutateStoredRun,
   maybeFinalize,
   recordReconcileCheck,
@@ -2000,7 +1915,7 @@ export const coordinatorTestHooks = {
     await waitForBackgroundSettlements();
     return completed;
   },
-  saveProviderArtifact,
+  saves,
   reconcileCaptureRecoveryRecords,
   /** Reconciles once and waits for the saves it started; `sweepRuns` does not wait. */
   reconcileRuns: async () => {
@@ -2015,7 +1930,8 @@ export const coordinatorTestHooks = {
     fallbackBrowserSessionId = undefined;
     runMutationTails.clear();
     captureMutationTails.clear();
-    artifactSaveMutationTails.clear();
+    saves.reset();
+    broadcastTails.clear();
     clipboardMutationTails.clear();
     captureScanPromise = undefined;
     captureScanRequested = false;
