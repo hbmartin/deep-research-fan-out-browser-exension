@@ -782,7 +782,7 @@ export async function commitCaptureJob(options: {
     const captureChanged = providerRun.captureId !== options.id
       || (providerRun.artifactRevision !== undefined && providerRun.artifactRevision !== revision)
       || (degraded && !providerRun.degraded);
-    const recoveredStorageFailure = providerRun.captureRecoveryReason === 'storage_failure';
+    const recoveredStorageFailure = isStorageFailureRecovery(providerRun);
     providerRun.captureId = options.id;
     providerRun.artifactRevision = revision;
     clearCaptureRecovery(providerRun);

@@ -2,7 +2,7 @@
 import 'fake-indexeddb/auto';
 import { openDB } from 'idb';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { captureId, captureJobIsEligible, deleteJob, deleteReportDirectoryConfig, getCapture, getJob, getRedirect, getReportDirectoryConfig, getRun, inspectCaptureRecovery, listPausedCaptureJobIds, listRuns, nextCaptureJob, pruneExpiredRedirects, putCapture, putJob, putRedirect, putReportDirectoryConfig, putRun, REDIRECT_RETENTION_MS } from '../src/db';
+import { CAPTURE_STORAGE_FAILURE_DETAIL, captureId, captureJobIsEligible, commitCaptureJob, deleteJob, deleteReportDirectoryConfig, getCapture, getJob, getRedirect, getReportDirectoryConfig, getRun, inspectCaptureRecovery, listPausedCaptureJobIds, listRuns, nextCaptureJob, normalizeCaptureRecovery, pruneExpiredRedirects, putCapture, putJob, putRedirect, putReportDirectoryConfig, putRun, REDIRECT_RETENTION_MS } from '../src/db';
 import type { Capture, CaptureJob, Run } from '../src/types';
 
 const capture: Capture = {
@@ -293,6 +293,43 @@ describe('run history', () => {
       await expect(inspectCaptureRecovery(id, runId, 'chatgpt')).resolves.toMatchObject({ kind: 'saved_capture' });
       expect(captureReads).toBe(0);
     } finally { getSpy.mockRestore(); }
+  });
+
+  it.each([
+    { name: 'before any normalization', normalizeFirst: false, flags: { captureRecoveryInProgress: true } },
+    { name: 'after normalization cleared its reason', normalizeFirst: true, flags: { captureRecoveryReason: 'storage_failure' as const } },
+  ])('completes a recovered storage failure committed $name', async ({ normalizeFirst, flags }) => {
+    const runId = `recovered-storage-${crypto.randomUUID()}`;
+    const id = captureId(runId, 'chatgpt');
+    try {
+      await putRun({
+        recordVersion: 2, id: runId, query: 'query', createdAt: Date.now(), completedAt: Date.now(), windowId: 1,
+        status: 'complete', slug: 'query', reportFolder: 'query-recovered', downloadFolder: 'deep-research/query-recovered',
+        providerRuns: {
+          chatgpt: {
+            provider: 'chatgpt', tabId: 1, status: 'failed', statusDetail: CAPTURE_STORAGE_FAILURE_DETAIL,
+            submittedQuery: 'query', appendString: '', attempts: 0, degraded: false, adapterVersion: 'test',
+            completedAt: Date.now(), ...flags,
+          },
+        },
+      });
+      await putJob({
+        id, runId, provider: 'chatgpt', tabId: 1, state: 'queued', createdAt: Date.now(), attempts: 0,
+        domMarkdown: 'A retained report recovered after its capture storage failure.', domCitations: [],
+      });
+      if (normalizeFirst) {
+        await normalizeCaptureRecovery(id, runId, 'chatgpt');
+        expect((await getRun(runId))?.providerRuns.chatgpt?.captureRecoveryReason).toBeUndefined();
+      }
+
+      await expect(commitCaptureJob({ id, runId, provider: 'chatgpt', capture: { ...capture } }))
+        .resolves.toMatchObject({ outcome: 'committed', completed: true });
+
+      const recovered = (await getRun(runId))?.providerRuns.chatgpt;
+      expect(recovered).toMatchObject({ status: 'complete', captureId: id });
+      expect(recovered?.statusDetail).toBeUndefined();
+      expect(recovered?.captureRecoveryInProgress).toBeUndefined();
+    } finally { await deleteJob(id); }
   });
 
   it('rejects obsolete run records instead of migrating them on read', async () => {
