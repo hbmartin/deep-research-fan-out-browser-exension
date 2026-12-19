@@ -131,7 +131,7 @@ describe('side-panel rendering', () => {
         captureReviewPending: true, captureRecoveryInProgress: true,
       },
     } }] });
-    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'End provider']);
+    expect(providerActionLabels()).toEqual(['Open', 'Copy current']);
     expect(document.querySelector('.warning')?.textContent).toBe('Retrying the retained report…');
 
     runtimeListener?.({ type: 'runs:changed', runs: [{ ...completed, providerRuns: {
@@ -170,6 +170,32 @@ describe('side-panel rendering', () => {
       },
     } }] });
     expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'Save again']);
+
+    const showFile = (state: 'saving' | 'uncertain' | 'dismissed' | 'confirmed') => {
+      runtimeListener?.({ type: 'runs:changed', runs: [{ ...completed, providerRuns: {
+        chatgpt: { ...completed.providerRuns.chatgpt!, saveReceipt: undefined, delivery: {
+          state, attemptId: 'attempt', destination: 'downloads', path: 'example/report.md',
+        } },
+      } }] });
+    };
+    showFile('saving');
+    const action = (label: string) => Array.from(document.querySelectorAll<HTMLButtonElement>('.provider-row button'))
+      .find((node) => node.textContent === label)!;
+    expect(action('Copy').disabled).toBe(false);
+    expect(action('Save again').disabled).toBe(true);
+    expect(document.querySelector('.run-actions')?.textContent).toContain('Re-run query');
+    showFile('uncertain');
+    expect(document.querySelector('.file-path')?.textContent).toContain('Downloads · example/report.md');
+    expect(providerActionLabels()).toEqual(['Open', 'Copy', 'I found it', 'Save another copy', 'Dismiss']);
+    action('Save another copy').click();
+    await vi.waitFor(() => expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
+      type: 'provider:resolve-save', runId: 'run', provider: 'chatgpt', attemptId: 'attempt', action: 'copy',
+    }));
+    showFile('dismissed');
+    expect(providerActionLabels()).toEqual(['Open', 'Copy', 'Save again']);
+    expect(document.querySelector('.provider-row')?.textContent).toContain('unverified');
+    showFile('confirmed');
+    expect(document.querySelector('.provider-row')?.textContent).toContain('confirmed by you');
 
     runtimeListener?.({ type: 'runs:changed', runs: [update] });
     const sendMessage = browser.runtime.sendMessage as unknown as ReturnType<typeof vi.fn>;

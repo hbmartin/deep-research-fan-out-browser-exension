@@ -13,6 +13,7 @@ let queryTextarea: HTMLTextAreaElement;
 let previewsNode: HTMLElement | undefined;
 let noticeNode: HTMLElement | undefined;
 let historyNode: HTMLElement | undefined;
+let snapshotVersion = 0;
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
@@ -66,7 +67,6 @@ async function command(
     }
     throw new Error(response.error);
   }
-  if (response.runs) runs = response.runs;
   await reload();
 }
 
@@ -87,9 +87,24 @@ function providerRow(run: Run, provider: ProviderId): HTMLElement {
     const destination = providerRun.saveReceipt.destination === 'directory'
       ? 'Selected folder'
       : providerRun.saveReceipt.fallbackReason ? 'Downloads fallback' : 'Downloads';
-    const receipt = element('p', 'save-receipt', `Saved to ${destination} · ${new Date(providerRun.saveReceipt.savedAt).toLocaleString()}`);
+    const label = providerRun.delivery && providerRun.delivery.state !== 'saved' ? 'Previous save' : 'Saved';
+    const receipt = element('p', 'save-receipt', `${label} to ${destination} · ${new Date(providerRun.saveReceipt.savedAt).toLocaleString()}`);
     receipt.title = providerRun.saveReceipt.actualRelativePath ?? providerRun.saveReceipt.requestedRelativePath;
     row.append(receipt);
+  }
+  const file = providerRun.delivery;
+  const writing = file?.state === 'queued' || file?.state === 'saving';
+  if (file && file.state !== 'saved') {
+    const labels = {
+      queued: 'File queued', saving: 'Saving file…', failed: 'File save failed. Try saving again.',
+      uncertain: 'Check whether this file was saved.', confirmed: 'File confirmed by you.',
+      dismissed: 'File unverified. Automatic saving stopped.',
+    };
+    const message = element('p', file.state === 'failed' || file.state === 'uncertain' ? 'warning' : 'detail', labels[file.state]);
+    if (file.path && file.state === 'uncertain') {
+      message.append(element('span', 'file-path', `${file.destination === 'directory' ? 'Selected folder' : 'Downloads'} · ${file.path}`));
+    }
+    row.append(message);
   }
   const actions = element('div', 'actions');
   actions.append(button('Open', () => command({ type: 'provider:focus', runId: run.id, provider }), 'secondary'));
@@ -122,9 +137,21 @@ function providerRow(run: Run, provider: ProviderId): HTMLElement {
   }
   const captureActionPending = providerRun.captureReviewPending
     || providerRun.captureRecoveryPending || providerRun.captureRecoveryInProgress;
-  if (isTerminalProviderStatus(providerRun.status) && !captureActionPending) {
-    actions.append(button('Save again', () => command({ type: 'provider:save', runId: run.id, provider }), 'secondary'));
-  } else if (!isTerminalProviderStatus(providerRun.status)) {
+  const save = () => command({ type: 'provider:save', runId: run.id, provider, attemptId: file?.attemptId });
+  if (file?.state === 'uncertain' && !providerRun.captureRecoveryInProgress) {
+    const resolve = (action: 'confirm' | 'dismiss' | 'copy') => command({
+      type: 'provider:resolve-save', runId: run.id, provider, attemptId: file.attemptId, action,
+    });
+    actions.append(
+      button('I found it', () => resolve('confirm'), 'secondary'),
+      button('Save another copy', () => resolve('copy')),
+      button('Dismiss', () => resolve('dismiss'), 'ghost'),
+    );
+  } else if (isTerminalProviderStatus(providerRun.status) && !captureActionPending) {
+    const again = button('Save again', save, 'secondary');
+    again.disabled = writing;
+    actions.append(again);
+  } else if (!isTerminalProviderStatus(providerRun.status) && run.completedAt === undefined) {
     actions.append(button('End provider', () => command(
       { type: 'provider:end', runId: run.id, provider }, ['provider_terminal'],
     ), 'danger'));
@@ -133,12 +160,24 @@ function providerRow(run: Run, provider: ProviderId): HTMLElement {
   return row;
 }
 
-function runCard(run: Run, index: number): HTMLElement {
+function runCard(run: Run, index: number): HTMLDetailsElement {
   const details = element('details', 'run-card');
-  details.open = index < 2 || run.status !== 'complete';
+  const providers = Object.values(run.providerRuns);
+  const needsCheck = providers.filter((item) => item.delivery?.state === 'uncertain' || item.delivery?.state === 'failed').length;
+  details.open = index < 2 || run.status !== 'complete' || needsCheck > 0;
+  details.dataset.run = run.id;
   const summary = element('summary');
   const text = element('div');
   text.append(element('strong', '', run.query), element('span', 'run-meta', `${run.status.replaceAll('_', ' ')} · ${new Date(run.createdAt).toLocaleString()}`));
+  if (providers.some((item) => item.delivery)) {
+    const ready = providers.filter((item) => item.captureId).length;
+    const saved = providers.filter((item) => item.delivery?.state === 'saved' || item.delivery?.state === 'confirmed').length;
+    const pending = providers.filter((item) => item.delivery?.state === 'queued' || item.delivery?.state === 'saving').length;
+    const counts = [`${ready} ${ready === 1 ? 'report' : 'reports'} ready`, `${saved} ${saved === 1 ? 'file' : 'files'} saved`];
+    if (pending) counts.push(`${pending} saving`);
+    if (needsCheck) counts.push(`${needsCheck} ${needsCheck === 1 ? 'needs' : 'need'} attention`);
+    text.append(element('span', needsCheck ? 'warning' : 'detail', counts.join(' · ')));
+  }
   summary.append(text);
   details.append(summary);
   const list = element('ul', 'providers');
@@ -147,6 +186,7 @@ function runCard(run: Run, index: number): HTMLElement {
   const actions = element('div', 'run-actions');
   if (run.status === 'complete') actions.append(button('Re-run query', () => command({ type: 'run:rerun', runId: run.id })));
   else actions.append(button('End run', () => command({ type: 'run:end', runId: run.id }), 'danger'));
+  actions.append(element('span', 'run-id', `Run ${run.id.slice(0, 8)}`));
   details.append(actions);
   return details;
 }
@@ -169,10 +209,75 @@ function renderNotice(): void {
 function renderHistory(): void {
   const history = historyNode;
   if (!history) return;
+  const expanded = new Map(Array.from(history.querySelectorAll('details'), (node) => [node.dataset.run, node.open]));
   history.replaceChildren(element('h2', '', runs.length ? 'Runs' : 'No runs yet'));
   if (!runs.length) history.append(element('p', 'empty', 'Start a query above or use “dr” in the address bar.'));
-  runs.forEach((run, index) => history.append(runCard(run, index)));
+  runs.forEach((run, index) => {
+    const card = runCard(run, index);
+    card.open = expanded.get(run.id) ?? card.open;
+    history.append(card);
+  });
   refreshTimers();
+}
+
+function diagnosticsPanel(): HTMLElement {
+  const panel = element('details', 'diagnostics');
+  const output = element('pre');
+  const actions = element('div', 'actions');
+  const feedback = element('p', 'save-receipt');
+  feedback.setAttribute('role', 'status');
+  let snapshot = '';
+  let generation = 0;
+  const refresh = async () => {
+    const versionRequested = ++generation;
+    feedback.textContent = '';
+    const result = await sendRequest({ type: 'diagnostics:read' });
+    if (versionRequested !== generation) return;
+    if (!result.ok || !result.diagnostics) throw new Error('Could not read diagnostics.');
+    const { events, pending, saves, version, databaseVersion } = result.diagnostics;
+    snapshot = JSON.stringify(result.diagnostics, null, 2);
+    const lines = [...events].reverse().map((event) => {
+      const stamp = new Date(event.at).toISOString().slice(5, 19).replace('T', ' ');
+      const details = [event.event, event.error, event.attemptId, event.destination, event.reason, event.method,
+        event.attempt && `try ${event.attempt}`, event.elapsedMs !== undefined && `${event.elapsedMs} ms`];
+      return [stamp, event.runId, event.provider].filter(Boolean).join('  ') + '\n' + details.filter(Boolean).join('  ');
+    });
+    output.textContent = [
+      `Extension ${version} · Database ${databaseVersion}`,
+      `Captures  ${pending.queued} queued · ${pending.leased} leased · ${pending.paused} paused · ${pending.orphaned} orphaned`,
+      `Files  ${pending.saves} pending`,
+      ...saves.map((job) => `${job.runId}  ${job.provider}  ${job.attemptId}  ${job.state}  ${Math.round(job.ageMs / 1000)}s`),
+      '', 'Recent events · UTC', lines.join('\n\n') || 'No events yet.',
+    ].join('\n');
+  };
+  actions.append(
+    button('Refresh', refresh, 'secondary'),
+    button('Copy diagnostics', async () => {
+      if (!snapshot) await refresh();
+      if (!snapshot) return;
+      try {
+        await navigator.clipboard.writeText(snapshot);
+        feedback.textContent = 'Diagnostics copied.';
+      } catch {
+        feedback.textContent = 'Clipboard unavailable. Select the log below to copy it manually.';
+      }
+    }, 'secondary'),
+    button('Clear log', async () => {
+      const result = await sendRequest({ type: 'diagnostics:clear' });
+      if (!result.ok) throw new Error(result.error);
+      snapshot = '';
+      output.textContent = '';
+      await refresh();
+      feedback.textContent = 'Log cleared.';
+    }, 'ghost'),
+  );
+  panel.append(element('summary', '', 'Local diagnostics'),
+    element('p', 'hint', 'The last 200 events stay in this browser. Match a run ID above to the events below. Queries, report text, paths and clipboard contents are excluded.'),
+    actions, feedback, output);
+  panel.addEventListener('toggle', () => {
+    if (panel.open) void refresh().catch(() => setNotice('Could not read diagnostics.'));
+  });
+  return panel;
 }
 
 function renderShell(): void {
@@ -206,12 +311,14 @@ function renderShell(): void {
   noticeNode.setAttribute('role', 'status');
   noticeNode.setAttribute('aria-live', 'polite');
   historyNode = element('section', 'history');
-  app.append(header, launch, noticeNode, historyNode);
+  app.append(header, launch, noticeNode, historyNode, diagnosticsPanel());
   renderHistory();
 }
 
 async function reload(): Promise<void> {
+  const version = ++snapshotVersion;
   const response = await sendRequest({ type: 'runs:list' });
+  if (snapshotVersion !== version) return;
   if (!response.ok) return setNotice(response.error);
   runs = response.runs ?? [];
   renderHistory();
@@ -219,6 +326,7 @@ async function reload(): Promise<void> {
 
 browser.runtime.onMessage.addListener((event: BackgroundEvent) => {
   if (event.type !== 'runs:changed') return;
+  snapshotVersion++;
   runs = event.runs;
   if (!settings) return;
   renderHistory();

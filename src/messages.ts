@@ -1,3 +1,4 @@
+import type { readDiagnostics } from './diagnostics';
 import type { CaptureJob, CapturedResearchTrail, DomCitation, ProviderId, ProviderRunStatus, Run, RunId } from './types';
 
 export interface CurrentResponseSnapshot {
@@ -29,7 +30,9 @@ export type RuntimeRequest =
   | { type: 'provider:focus'; runId: RunId; provider: ProviderId }
   | { type: 'provider:copy'; runId: RunId; provider: ProviderId }
   | { type: 'provider:copy-current'; runId: RunId; provider: ProviderId }
-  | { type: 'provider:save'; runId: RunId; provider: ProviderId }
+  | { type: 'provider:save'; runId: RunId; provider: ProviderId; attemptId?: string }
+  | { type: 'provider:resolve-save'; runId: RunId; provider: ProviderId; attemptId: string; action: 'confirm' | 'dismiss' | 'copy' }
+  | { type: 'diagnostics:read' | 'diagnostics:clear' }
   | { type: 'provider:retry-capture'; runId: RunId; provider: ProviderId }
   | { type: 'provider:copy-retained-job'; runId: RunId; provider: ProviderId }
   | { type: 'provider:discard-blocked-job'; runId: RunId; provider: ProviderId }
@@ -43,7 +46,7 @@ export type RuntimeRequest =
   | { type: 'capture:offscreen-result'; requestId: string; ok: boolean; text?: string; error?: string };
 
 export type RuntimeResponse =
-  | { ok: true; runs?: Run[]; run?: Run; job?: CaptureJob; providerState?: ProviderSnapshot }
+  | { ok: true; diagnostics?: Awaited<ReturnType<typeof readDiagnostics>>; runs?: Run[]; run?: Run; job?: CaptureJob; providerState?: ProviderSnapshot }
   | { ok: false; error: string; code?: RuntimeErrorCode; providerState?: ProviderSnapshot };
 
 export type BackgroundEvent = { type: 'runs:changed'; runs: Run[] } | {

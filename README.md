@@ -9,11 +9,34 @@ A local-first WXT extension that launches the same query in the deep-research mo
 
 Both targets provide the address-bar keyword `dr`, side panel/sidebar dashboard, parallel tab groups, research-mode safety checks, completion notifications, Markdown capture, history, re-run, and settings import/export.
 
-On Chromium, Options can connect a report destination through the File System Access API. The directory handle stays in local IndexedDB and is reused only while read/write permission is already granted; the background worker never opens a permission prompt. Firefox, unsupported contexts, revoked permission, and direct-write errors fall back immediately to the browser Downloads API. Downloads are organized as `<downloadRoot>/<48-character-query-slug>-<first-8-run-id>/`, while a connected directory receives the same run folder directly. Existing files are preserved with numbered copies.
+On Chromium, Options can connect a report destination through the File System Access API. The directory handle stays in local IndexedDB. The background worker uses the folder only when permission is already granted. Firefox uses Downloads, as does Chromium if the folder is unavailable before a write starts. Downloads are organized as `<downloadRoot>/<48-character-query-slug>-<first-8-run-id>/`, while a connected directory receives the same run folder directly. Existing files are preserved with numbered copies.
 
 Grok captures the complete Sources sidebar into a search index and globally deduplicated source catalog. Source titles and URLs are always included; snippets and outbound links are enabled by default and can be disabled in Options. If Grok reports more results than the extension can capture, the available sources are still saved with an explicit warning and degraded status.
 
 While a provider is still running, use **Copy current** in its side-panel row or **Copy current response** in the provider page’s context menu. This copies normalized Markdown and visible references without saving a capture or changing the run state.
+
+## Research and file status
+
+A run finishes when every provider has a stored outcome. **Copy** works as soon as a report is available. The panel tracks files separately. **Retry report** processes retained text for just that provider. A retry accepted before the first completion delays the summary. A later retry keeps the original completion time. **Re-run query** starts a separate run.
+
+New reports and their automatic save requests share one IndexedDB transaction. Upgrading from database version 3 preserves history, pending captures and the selected folder. Linking an existing report never queues a download. **Save again** requests a separate copy explicitly.
+
+After a restart, the extension resumes queued work and checks each started download against its unique browser URL. A missing history item or an interrupted folder write can leave the outcome unclear. Check the destination shown in history. **I found it** records your confirmation, **Save another copy** starts a new attempt, and **Dismiss** leaves an unverified entry without another warning.
+
+## Debugging capture and save failures
+
+Open **Local diagnostics** below the run history. Match the eight-character run ID to the provider and attempt ID. **Refresh** loads queue counts, pending file ages and recent events, newest first. **Copy diagnostics** copies the snapshot as JSON for inspection. **Clear log** removes the events and leaves queued work and reports intact.
+
+| Events | What to check |
+| --- | --- |
+| `capture.claim` followed by `capture.retry` or `capture.pause` | Check the attempt number and error class. A paused report can be retried from history. |
+| `capture.cancel` or `capture.stale` | Look for the replacement claim and its commit. Superseded work cannot commit a report. |
+| `save.queued` or `save.start` | Compare the pending age and destination with the browser download manager. A started download can still be in progress. |
+| `save.receipt_failed` | Check for a later `save.saved` or `save.uncertain` for the same attempt before requesting a copy. |
+| `save.fallback`, `save.folder_failed` or `save.download_interrupted` | Check folder permissions, disk space and browser download history. |
+| `notification.failure` or `panel.failure` | Reopen the panel to check the stored outcome. If local storage is unavailable, inspect the extension background console for the sanitized error class. |
+
+The browser stores up to 200 local events. No logs are sent automatically. Events exclude report content, prompts, clipboard data, URLs, paths, raw error messages and stack traces. Review the timestamps and provider names before sharing a snapshot.
 
 ## Development
 

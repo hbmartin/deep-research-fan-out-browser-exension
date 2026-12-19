@@ -12,7 +12,7 @@ const capture: Capture = {
 
 async function putLegacyJob(job: CaptureJob): Promise<void> {
   await getJob('__initialize__');
-  const database = await openDB('deep-research-fan-out', 3);
+  const database = await openDB('deep-research-fan-out', 4);
   try { await database.put('jobs', job); }
   finally { database.close(); }
 }
@@ -71,7 +71,7 @@ describe('run history', () => {
       const normalized = await getJob(invalid.id);
       expect(normalized?.id).toBe(invalid.id);
       expect(normalized?.orphanedAt).toBeUndefined();
-      const raw = await openDB('deep-research-fan-out', 3);
+      const raw = await openDB('deep-research-fan-out', 4);
       expect((await raw.get('jobs', invalid.id))?.orphanedAt).toBe('yesterday');
       raw.close();
       expect(await nextCaptureJob()).toBeUndefined();

@@ -58,3 +58,13 @@ button.danger { border: 1px solid #fecdca; background: #fff6f5; color: #b42318; 
   .preview strong, .run-meta, .hint, .preview, .elapsed, .detail, button.ghost { color: #98a2b3; }
   .save-receipt { color: #6ce9a6; }
 }
+
+.file-path { display: block; margin-top: 4px; overflow-wrap: anywhere; }
+.run-id { align-self: center; margin-left: auto; color: #667085; font: 11px ui-monospace, monospace; }
+.diagnostics { margin-top: 20px; border-top: 1px solid #c9d0d9; padding-top: 12px; }
+.diagnostics summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.diagnostics pre { max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.6 ui-monospace, monospace; }
+@media (prefers-color-scheme: dark) {
+  .run-id { color: #98a2b3; }
+  .warning { color: #fec84b; }
+}

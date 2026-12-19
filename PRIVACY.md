@@ -8,13 +8,17 @@ The extension handles queries entered by the user, per-provider instruction suff
 
 ## Storage and transmission
 
-Settings are stored through the browser’s sync-storage feature. Run history and captured reports are stored locally in extension-scoped IndexedDB and are deleted when evicted from the 20-run history or when the extension is removed. If the user selects a report directory, its directory handle, display name, and configuration time are stored only in local IndexedDB. The handle is never synced or included in settings exports.
+Settings are stored through the browser’s sync-storage feature. Run history and captured reports are stored locally in extension-scoped IndexedDB until the extension or its local data is removed. Pending file saves reference a report version. To verify a write after a restart, the extension stores the expected relative path and, for browser downloads, a temporary blob URL and the browser download ID when available. It removes the queue entry when the attempt is resolved or marked for review. If the user selects a report directory, its directory handle, display name, and configuration time are stored only in local IndexedDB. The handle is never synced or included in settings exports.
 
 Queries are sent only by entering them into the user’s authenticated sessions at ChatGPT, Claude, Gemini, and Grok. The extension has no backend and transmits no information to its developer. Gemini citation wrapper URLs on `vertexaisearch.cloud.google.com` are followed to determine their canonical source URL; no report text is included in those requests.
 
+## Local diagnostics
+
+The extension keeps the latest 200 processing events in local IndexedDB. Events include timestamps, provider names, shortened run and attempt IDs, processing stages, duration, destination type and error categories. The diagnostic view also shows the extension and database versions, queue counts and pending save ages. Diagnostics exclude queries, report text, clipboard contents, file paths, URLs and raw exception messages. No diagnostics are sent automatically. You can inspect, copy or clear the log in the side panel.
+
 ## Clipboard and report files
 
-The extension temporarily reads provider-generated report text from the clipboard. When enabled, it restores the prior clipboard value only if the clipboard still contains the provider-copied report, so newer user clipboard activity is never overwritten. On supported Chromium browsers, the user can explicitly select a local directory for Markdown artifacts. The extension writes new files there but does not read, move, or delete existing reports. If that directory is unavailable or permission is not already granted, artifacts are saved immediately through the browser download manager. Firefox uses the download manager.
+The extension temporarily reads provider-generated report text from the clipboard. When enabled, it restores the prior clipboard value only if the clipboard still contains the provider-copied report, so newer user clipboard activity is never overwritten. On supported Chromium browsers, the user can explicitly select a local directory for Markdown artifacts. The extension writes new files there but does not read, move, or delete existing reports. If that directory is unavailable or permission is not already granted before a write starts, artifacts go to the browser download manager. The extension checks matching browser download records to verify completion. If a write may already have started and its outcome is uncertain, it asks you to check the file before creating another copy. Firefox uses the download manager.
 
 ## Permissions
 

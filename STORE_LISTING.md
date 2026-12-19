@@ -10,7 +10,7 @@
 - `alarms`: reconcile long-running work after a background context sleeps.
 - `notifications`: identify completed providers and providers requiring user input.
 - `contextMenus`: offer an explicit “Copy current response” action on the four supported provider sites.
-- `downloads`: save one Markdown status/report artifact per enabled provider on Firefox and whenever a selected Chromium folder is unavailable. The permission remains required because Downloads is the automatic fallback.
+- `downloads`: save one Markdown status/report artifact per enabled provider on Firefox and whenever a selected Chromium folder is unavailable. The extension uses the same permission to check its own downloads for completion and reconcile interrupted saves.
 - `clipboardRead` and `clipboardWrite`: read provider copy-button output and safely restore the prior clipboard value.
 - `offscreen` (Chrome): provide the DOM context needed for clipboard and Blob URL operations from an MV3 service worker.
 - `sidePanel` (Chrome): provide the launch, monitoring, and history interface. Firefox uses its separate sidebar API.
