@@ -106,14 +106,23 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
     void publish().catch((error) => trace('panel.failure', context(job), error));
   }
 
+  /** Repeats a rejected update once, because a transient storage error should not decide a save. */
+  async function commitTwice(job: SaveJob, commit: () => Promise<void>): Promise<void> {
+    await commit().catch((error) => {
+      if (error instanceof Superseded) throw error;
+      trace('save.receipt_failed', context(job), error);
+      return commit();
+    });
+  }
+
   // Chromium can finish closing a stream after the worker disconnects.
   async function beginFolderClose(job: SaveJob, selectionId: string): Promise<void> {
     const folderWrite = { selectionId, phase: 'closing' } as const;
-    await lock(job.runId, async () => {
+    await commitTwice(job, () => lock(job.runId, async () => {
       const item = (await getRun(job.runId))?.providerRuns[job.provider];
       if (!owns(item, job) || item.delivery?.state !== 'saving') throw new Superseded();
       await (await db()).put('saves', { ...job, folderWrite });
-    });
+    }));
     job.folderWrite = folderWrite;
   }
 
@@ -128,19 +137,14 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
     job.lookupAttempts = undefined;
     job.lookupAttemptedAt = undefined;
     pendingRequeues.set(job.id, job);
-    const commit = () => lock(job.runId, async () => {
+    // The worker may stop before the next sweep, and this update exists only in its memory.
+    await commitTwice(job, () => lock(job.runId, async () => {
       const run = await getRun(job.runId);
       const item = run?.providerRuns[job.provider];
       if (!run || !owns(item, job)) throw new Superseded();
       item.delivery = projection(job, 'queued');
       await putRun(run, [job]);
-    });
-    // The worker may stop before the next sweep, and this update exists only in its memory.
-    await commit().catch((error) => {
-      if (error instanceof Superseded) throw error;
-      trace('save.receipt_failed', context(job), error);
-      return commit();
-    });
+    }));
     pendingRequeues.delete(job.id);
   }
 
@@ -281,6 +285,7 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
       const permissionGranted = await queryDirectoryPermission(config.handle) === 'granted';
       if (permissionGranted) {
         let paths: Awaited<ReturnType<typeof writeUniqueMarkdown>> | undefined;
+        let staged = false;
         try {
           paths = await writeUniqueMarkdown(config.handle, run.reportFolder, filename, artifact, async (path) => {
             job.destination = 'directory';
@@ -288,9 +293,19 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
             job.actualRelativePath = path;
             job.requestedRelativePath = `${run.reportFolder}/${filename}`;
             await authorize(() => begin(job));
-          }, () => authorize(() => beginFolderClose(job, selectionId)));
+          }, () => {
+            staged = true;
+            return authorize(() => beginFolderClose(job, selectionId));
+          });
         } catch (error) {
-          if (authorizationFailed) throw error;
+          if (authorizationFailed) {
+            if (!staged || error instanceof Superseded) throw error;
+            // Local storage failed, not the folder, and the file was never closed.
+            // Counting the attempt limits how many empty files this can leave.
+            trace('save.receipt_failed', context(job), error);
+            await retry(job);
+            return;
+          }
           const unverified = error instanceof UnverifiedWriteError;
           const reason = unverified ? error.cause : error;
           trace('save.folder_failed', context(job), reason);
