@@ -547,30 +547,117 @@ describe('coordinator run guards', () => {
     expect(platform.downloadText).not.toHaveBeenCalled();
   });
 
-  it('does not close a staged file if the close marker cannot be saved', async () => {
-    reportStorage.config = folderConfig();
-    const stored = run({ grok: provider('grok', 659, 'failed') });
-    await putRun(stored);
-    const original = IDBObjectStore.prototype.put;
-    const fault = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
-      if (this.name === 'saves' && value.runId === stored.id && value.folderWrite?.phase === 'closing') {
-        throw new DOMException('temporary quota failure', 'QuotaExceededError');
-      }
-      return original.call(this, value, key);
+  describe('when the close marker cannot be saved', () => {
+    /** Rejects the marker, and the queue update that follows a rejected marker if asked. */
+    async function rejectCloseMarker(runId: string, rejections: number, action: () => Promise<void>, rejectRequeue = false) {
+      let remaining = rejections;
+      const original = IDBObjectStore.prototype.put;
+      const fault = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+        if (this.name === 'saves' && value.runId === runId
+          && ((value.folderWrite?.phase === 'closing' && remaining-- > 0) || (rejectRequeue && value.attempts))) {
+          throw new DOMException('temporary quota failure', 'QuotaExceededError');
+        }
+        return original.call(this, value, key);
+      });
+      try { await action(); }
+      finally { fault.mockRestore(); }
+    }
+
+    async function saveWithoutMarker(rejections: number, rejectRequeue = false) {
+      reportStorage.config = folderConfig();
+      const stored = run({ grok: provider('grok', 659, 'failed') });
+      await putRun(stored);
+      await rejectCloseMarker(stored.id, rejections, () => saveAgain(stored.id, 'grok'), rejectRequeue);
+      const currentProvider = async () => (await getRun(stored.id))?.providerRuns.grok;
+      return { stored, currentProvider, id: (await currentProvider())!.delivery!.attemptId };
+    }
+
+    async function sweepLater(sweep: () => Promise<void>) {
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+      try { await sweep(); }
+      finally { clock.mockRestore(); }
+    }
+
+    async function resumeSaves() {
+      await coordinatorTestHooks.saves.resume();
+      await coordinatorTestHooks.saves.idle();
+    }
+
+    it('repeats the marker at once and closes the same file', async () => {
+      const { currentProvider } = await saveWithoutMarker(1);
+
+      expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(1);
+      expect(reportStorage.closeMarkdown).toHaveBeenCalledTimes(1);
+      expect((await currentProvider())?.saveReceipt).toMatchObject({ destination: 'directory' });
+      expect(platform.downloadText).not.toHaveBeenCalled();
     });
-    try { await saveAgain(stored.id, 'grok'); }
-    finally { fault.mockRestore(); }
 
-    expect(reportStorage.closeMarkdown).not.toHaveBeenCalled();
-    expect(reportStorage.markWriteFailure).not.toHaveBeenCalled();
-    expect(platform.downloadText).not.toHaveBeenCalled();
-    const id = (await getRun(stored.id))?.providerRuns.grok?.delivery?.attemptId;
-    expect(await (await db()).get('saves', id!)).toMatchObject({ folderWrite: { selectionId: 'reports', phase: 'before-close' } });
+    it.each([
+      { next: 'the next sweep', sweep: resumeSaves },
+      { next: 'a restart', sweep: restartSaves },
+    ])('leaves the file unclosed and returns to the folder after $next', async ({ sweep }) => {
+      const { id, currentProvider } = await saveWithoutMarker(Infinity);
 
-    reportStorage.isReportFileEmpty.mockResolvedValue(true);
-    await restartSaves();
-    expect((await getRun(stored.id))?.providerRuns.grok?.saveReceipt).toMatchObject({ destination: 'downloads' });
-    expect(platform.downloadText).toHaveBeenCalledTimes(1);
+      expect(reportStorage.closeMarkdown).not.toHaveBeenCalled();
+      expect(reportStorage.markWriteFailure).not.toHaveBeenCalled();
+      expect((await currentProvider())?.delivery).toEqual({ attemptId: id, state: 'queued' });
+      const queued = await (await db()).get('saves', id);
+      expect(queued).toMatchObject({ attempts: 1 });
+      expect(queued?.folderWrite).toBeUndefined();
+      expect(queued?.fallbackReason).toBeUndefined();
+
+      // The abandoned file is empty, which must not be mistaken for a folder failure.
+      reportStorage.isReportFileEmpty.mockResolvedValue(true);
+      await sweepLater(sweep);
+
+      expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(2);
+      const saved = await currentProvider();
+      expect(saved?.delivery).toMatchObject({ state: 'saved', destination: 'directory' });
+      expect(saved?.saveReceipt?.fallbackReason).toBeUndefined();
+      expect(platform.downloadText).not.toHaveBeenCalled();
+      expect(platform.notify).not.toHaveBeenCalled();
+    });
+
+    it('returns to the folder if the queue update is rejected too', async () => {
+      const { currentProvider } = await saveWithoutMarker(Infinity, true);
+      expect((await currentProvider())?.delivery).toMatchObject({ state: 'saving', destination: 'directory' });
+
+      reportStorage.isReportFileEmpty.mockResolvedValue(true);
+      await sweepLater(resumeSaves);
+
+      expect((await currentProvider())?.saveReceipt).toMatchObject({ destination: 'directory' });
+      expect(platform.downloadText).not.toHaveBeenCalled();
+    });
+
+    it('reports a failure after three attempts', async () => {
+      const { stored, id, currentProvider } = await saveWithoutMarker(Infinity);
+      const now = Date.now();
+      for (const minutes of [1, 2]) {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(now + minutes * 60_000);
+        try { await rejectCloseMarker(stored.id, Infinity, resumeSaves); }
+        finally { clock.mockRestore(); }
+      }
+
+      expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(3);
+      expect(reportStorage.closeMarkdown).not.toHaveBeenCalled();
+      expect((await currentProvider())?.delivery?.state).toBe('failed');
+      expect(await (await db()).get('saves', id)).toBeUndefined();
+      expect(platform.notify).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { rejections: 1, state: 'saved' },
+      { rejections: Infinity, state: 'failed' },
+    ])('ends a folder-only attempt as $state after $rejections rejections', async ({ rejections, state }) => {
+      reportStorage.config = folderConfig();
+      const { job, currentProvider } = await storedSave({ route: 'folder-only', attempts: 2 });
+
+      await rejectCloseMarker(job.runId, rejections, restartSaves);
+
+      expect((await currentProvider())?.delivery).toMatchObject({ state, destination: 'directory' });
+      expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(1);
+      expect(platform.downloadText).not.toHaveBeenCalled();
+    });
   });
 
   describe('the final attempt of a queued Downloads fallback', () => {
