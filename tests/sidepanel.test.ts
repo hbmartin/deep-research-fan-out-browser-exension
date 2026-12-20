@@ -136,6 +136,14 @@ describe('side-panel rendering', () => {
 
     runtimeListener?.({ type: 'runs:changed', runs: [{ ...completed, providerRuns: {
       chatgpt: {
+        ...completed.providerRuns.chatgpt!, status: 'capturing', completedAt: undefined,
+        captureId: undefined, saveReceipt: undefined,
+      },
+    } }] });
+    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'End provider']);
+
+    runtimeListener?.({ type: 'runs:changed', runs: [{ ...completed, providerRuns: {
+      chatgpt: {
         ...completed.providerRuns.chatgpt!, status: 'failed', captureId: undefined,
         saveReceipt: undefined, captureRecoveryPending: undefined,
       },

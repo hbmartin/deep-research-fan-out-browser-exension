@@ -72,6 +72,14 @@ export function classifyDirectoryError(error: unknown): ArtifactSaveFallbackReas
   return 'write_failed';
 }
 
+/** The folder rejected the final step, and the file may still hold the report. */
+export class UnverifiedWriteError extends Error {
+  constructor(cause: unknown) {
+    super('The folder write could not be verified.', { cause });
+    this.name = 'UnverifiedWriteError';
+  }
+}
+
 function errorName(error: unknown): string {
   return typeof error === 'object' && error && 'name' in error ? String(error.name) : '';
 }
@@ -118,6 +126,16 @@ export async function uniqueFilename(directory: FileSystemDirectoryHandle, reque
 // prevent a different version from reserving its own filename.
 const reservations = new Map<string, Promise<void>>();
 
+/** Whether the target is still 0 bytes. The empty file left by a failed write is removed. */
+async function discardIfEmpty(
+  directory: FileSystemDirectoryHandle, filename: string, file: FileSystemFileHandle,
+): Promise<boolean> {
+  try { if ((await file.getFile()).size !== 0) return false; }
+  catch { return false; }
+  await directory.removeEntry(filename).catch(() => undefined);
+  return true;
+}
+
 async function reserveFile(
   directory: FileSystemDirectoryHandle, folder: string, requested: string,
   beforeCreate?: (path: string) => Promise<void>,
@@ -142,6 +160,7 @@ async function reserveFile(
   }
 }
 
+/** Throws `UnverifiedWriteError` if the report may have been saved. After any other error it was not. */
 export async function writeUniqueMarkdown(
   root: FileSystemDirectoryHandle,
   relativeFolder: string,
@@ -152,13 +171,17 @@ export async function writeUniqueMarkdown(
   const directory = await createNestedDirectory(root, relativeFolder);
   const { filename, file } = await reserveFile(directory, relativeFolder, requestedFilename, beforeCreate);
   let writable: FileSystemWritableFileStream | undefined;
+  let closing = false;
   try {
     writable = await file.createWritable();
     await writable.write(markdown);
+    // The browser stages the text elsewhere and replaces the file only on close.
+    closing = true;
     await writable.close();
   } catch (error) {
     if (writable && typeof writable.abort === 'function') await writable.abort().catch(() => undefined);
-    throw error;
+    const empty = await discardIfEmpty(directory, filename, file);
+    throw closing && !empty ? new UnverifiedWriteError(error) : error;
   }
   return {
     requestedRelativePath: `${relativeFolder}/${requestedFilename}`,

@@ -20,7 +20,8 @@ export interface BrowserPlatform {
   readClipboard(): Promise<string>;
   writeClipboard(text: string): Promise<void>;
   downloadText(filename: string, text: string, beforeStart: (url: string) => Promise<void>): Promise<number>;
-  downloadState(url: string, id?: number): Promise<'saved' | 'saving' | 'failed' | 'uncertain'>;
+  /** `missing` means the browser lists no such download, which can be temporary. */
+  downloadState(url: string, id?: number): Promise<'saved' | 'saving' | 'failed' | 'uncertain' | 'missing'>;
   notify(id: string, title: string, message: string): Promise<void>;
   setBadge(text: string, color: string): Promise<void>;
 }
@@ -146,6 +147,7 @@ export function createPlatform(): BrowserPlatform {
       const byId = id === undefined ? [] : await browser.downloads.search({ id });
       const items = byId.some((item) => item.url === url) ? byId : await browser.downloads.search({ url });
       const matches = items.filter((item) => item.url === url);
+      if (!matches.length) return 'missing';
       if (matches.length !== 1) return 'uncertain';
       const item = matches[0]!;
       if (item.state === 'complete') return item.exists === false ? 'uncertain' : 'saved';

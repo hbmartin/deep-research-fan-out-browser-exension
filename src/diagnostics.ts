@@ -11,7 +11,7 @@ type EventName =
   | 'sweep.failure' | 'run.complete' | 'notification.failure' | 'panel.failure'
   | 'save.queued' | 'save.start' | 'save.verify' | 'save.fallback' | 'save.superseded'
   | 'save.saved' | 'save.failed' | 'save.uncertain' | 'save.confirmed' | 'save.dismissed'
-  | 'save.receipt_failed' | 'save.worker_failed' | 'save.check_failed';
+  | 'save.receipt_failed' | 'save.worker_failed' | 'save.check_failed' | 'save.retry';
 
 interface Context {
   runId?: string;

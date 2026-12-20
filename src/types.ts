@@ -49,6 +49,9 @@ export interface SaveJob {
   fallbackReason?: ArtifactSaveFallbackReason;
   downloadId?: number;
   downloadUrl?: string;
+  /** Counted tries of the current stage: delivering the file, then finding its download. */
+  attempts?: number;
+  attemptedAt?: number;
 }
 
 export interface ArtifactSaveReceipt {

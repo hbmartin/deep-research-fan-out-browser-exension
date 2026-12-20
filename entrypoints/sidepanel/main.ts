@@ -151,7 +151,9 @@ function providerRow(run: Run, provider: ProviderId): HTMLElement {
     const again = button('Save again', save, 'secondary');
     again.disabled = writing;
     actions.append(again);
-  } else if (!isTerminalProviderStatus(providerRun.status) && run.completedAt === undefined) {
+  } else if (!isTerminalProviderStatus(providerRun.status)
+    && (run.completedAt === undefined || !providerRun.captureRecoveryInProgress)) {
+    // Monitoring can resume after the run finished, and it still needs a way to stop.
     actions.append(button('End provider', () => command(
       { type: 'provider:end', runId: run.id, provider }, ['provider_terminal'],
     ), 'danger'));
