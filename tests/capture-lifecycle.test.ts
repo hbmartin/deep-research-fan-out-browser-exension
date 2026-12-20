@@ -10,7 +10,8 @@ import type { CaptureJob, ProviderId, Run } from '../src/types';
 const platform = vi.hoisted(() => ({
   readClipboard: vi.fn<() => Promise<string>>(),
   writeClipboard: vi.fn<(text: string) => Promise<void>>(),
-  downloadState: vi.fn<(url: string, id?: number) => Promise<'saved' | 'saving' | 'uncertain' | 'failed'>>(),
+  createBlob: vi.fn<() => Promise<string>>(),
+  downloadState: vi.fn<(url: string, id?: number) => Promise<'saved' | 'saving' | 'uncertain' | 'failed' | 'missing'>>(),
   downloadText: vi.fn<(path: string, text: string) => Promise<number>>(),
   notify: vi.fn<(id: string, title: string, text: string) => Promise<void>>(),
   setBadge: vi.fn(async () => undefined),
@@ -21,7 +22,7 @@ vi.mock('../src/platform', () => ({
   createPlatform: () => ({
     ...platform,
     downloadText: async (path: string, text: string, beforeStart: (url: string) => Promise<void>) => {
-      await beforeStart('blob:test/' + crypto.randomUUID());
+      await beforeStart(await platform.createBlob());
       return platform.downloadText(path, text);
     },
   }),
@@ -37,6 +38,7 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   platform.notify.mockReset().mockResolvedValue(undefined);
   platform.downloadState.mockReset().mockResolvedValue('saved');
+  platform.createBlob.mockReset().mockImplementation(async () => 'blob:test/' + crypto.randomUUID());
   platform.downloadText.mockReset().mockResolvedValue(100);
   platform.sendTabEvent.mockReset().mockResolvedValue(undefined);
   platform.readClipboard.mockReset().mockResolvedValue('');
@@ -487,16 +489,114 @@ it('bounds local diagnostics and excludes payloads, private paths and exception 
   expect(await (await db()).get('saves', save.id)).toEqual(save);
 });
 
-it('surfaces preparation failures without writing and accepts an explicit retry', async () => {
-  const { run, save, row } = await enqueueReport();
-  vi.spyOn(browser.storage.sync, 'get').mockRejectedValueOnce(new Error('settings unavailable'));
+/** Only `Date.now` moves, so fake-indexeddb keeps its real timers. */
+function controlClock() {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  return {
+    async sweep(elapsedMs: number) {
+      now += elapsedMs;
+      await hooks.reconcileRuns();
+    },
+  };
+}
+
+const fileNotices = () => platform.notify.mock.calls.filter(([id]) => id.startsWith('file:'));
+
+const unwrittenFailures = {
+  settings: () => vi.spyOn(browser.storage.sync, 'get').mockRejectedValue(new Error('settings unavailable')),
+  blob: () => platform.createBlob.mockRejectedValue(new Error('Clipboard operation timed out')),
+  download: () => platform.downloadText.mockRejectedValue(new Error('downloads unavailable')),
+};
+const failureStages = Object.keys(unwrittenFailures) as (keyof typeof unwrittenFailures)[];
+
+it.each(failureStages)('retries a %s failure on a later sweep because nothing was written', async (stage) => {
+  const { save, row } = await enqueueReport();
+  const clock = controlClock();
+  const fault = unwrittenFailures[stage]();
   await hooks.saves.schedule(save.id);
-  expect(platform.downloadText).not.toHaveBeenCalled();
+  expect((await row()).delivery).toEqual({ attemptId: save.id, state: 'queued' });
+  // No destination may stay behind, or a restart would look for a file that was never written.
+  const queued = await (await db()).get('saves', save.id);
+  expect([queued?.destination, queued?.downloadUrl, queued?.requestedRelativePath]).toEqual([undefined, undefined, undefined]);
+  expect((await readDiagnostics()).events).toContainEqual(expect.objectContaining({ event: 'save.retry', attempt: 1 }));
+  const calls = fault.mock.calls.length;
+  // Worker restarts sweep again at once. They must not use up the remaining attempts.
+  await clock.sweep(1_000);
+  await clock.sweep(1_000);
+  expect(fault.mock.calls.length).toBe(calls);
+  fault.mockReset();
+  if (stage === 'settings') vi.mocked(browser.storage.sync.get).mockImplementation(async () => ({}));
+  if (stage === 'blob') platform.createBlob.mockResolvedValue('blob:test/recovered');
+  if (stage === 'download') platform.downloadText.mockResolvedValue(100);
+  await clock.sweep(60_000);
+  expect((await row()).delivery).toMatchObject({ attemptId: save.id, state: 'saved' });
+  expect(platform.downloadText).toHaveBeenCalledTimes(1);
+  expect(fileNotices()).toHaveLength(0);
+});
+
+it.each(failureStages)('reports a lasting %s failure once after three attempts and accepts an explicit retry', async (stage) => {
+  const { run, save, row } = await enqueueReport();
+  const clock = controlClock();
+  const fault = unwrittenFailures[stage]();
+  await hooks.saves.schedule(save.id);
+  await clock.sweep(60_000);
+  expect((await row()).delivery?.state).toBe('queued');
+  // A clock that moves backwards must not postpone the next attempt.
+  await clock.sweep(-3_600_000);
   expect((await row()).delivery?.state).toBe('failed');
-  expect((await readDiagnostics()).events).toContainEqual(expect.objectContaining({ event: 'save.prepare_failed' }));
+  await clock.sweep(60_000);
+  expect(fileNotices()).toHaveLength(1);
+  expect(await (await db()).count('saves')).toBe(0);
+  fault.mockReset();
+  if (stage === 'settings') vi.mocked(browser.storage.sync.get).mockImplementation(async () => ({}));
+  if (stage === 'blob') platform.createBlob.mockResolvedValue('blob:test/recovered');
+  if (stage === 'download') platform.downloadText.mockResolvedValue(100);
   await hooks.saves.change(run.id, save.provider, 'save', save.id);
   await hooks.saves.idle();
   expect((await row()).delivery?.state).toBe('saved');
+});
+
+it('fails at once when the report version behind a save is gone', async () => {
+  const { job, save, row } = await enqueueReport();
+  await (await db()).delete('captures', job.id);
+  await hooks.saves.schedule(save.id);
+  expect((await row()).delivery?.state).toBe('failed');
+  expect(platform.downloadText).not.toHaveBeenCalled();
+});
+
+it.each(['rejected', 'empty'])('waits for the completion event after one %s download lookup', async (lookup) => {
+  const { save, row } = await enqueueReport();
+  if (lookup === 'rejected') platform.downloadState.mockRejectedValueOnce(new Error('lookup unavailable'));
+  else platform.downloadState.mockResolvedValueOnce('missing');
+  await hooks.saves.schedule(save.id);
+  expect((await row()).delivery?.state).toBe('saving');
+  await hooks.saves.resume(100);
+  await hooks.saves.idle();
+  expect((await row()).delivery?.state).toBe('saved');
+  expect((await row()).saveReceipt?.downloadId).toBe(100);
+  expect(fileNotices()).toHaveLength(0);
+  expect(platform.downloadText).toHaveBeenCalledTimes(1);
+});
+
+it('asks for a check only after three spaced lookups find no download', async () => {
+  const { save, row } = await enqueueReport();
+  const clock = controlClock();
+  // Two failed deliveries first: verification still gets all three of its own lookups.
+  platform.createBlob.mockRejectedValueOnce(new Error('timed out')).mockRejectedValueOnce(new Error('timed out'));
+  platform.downloadState.mockResolvedValue('missing');
+  await hooks.saves.schedule(save.id);
+  await clock.sweep(60_000);
+  await clock.sweep(60_000);
+  expect(platform.downloadText).toHaveBeenCalledTimes(1);
+  for (let restart = 0; restart < 5; restart++) await clock.sweep(1_000);
+  expect((await row()).delivery?.state).toBe('saving');
+  await clock.sweep(60_000);
+  expect((await row()).delivery?.state).toBe('saving');
+  await clock.sweep(60_000);
+  expect((await row()).delivery).toMatchObject({ state: 'uncertain', destination: 'downloads' });
+  expect(fileNotices()).toHaveLength(1);
+  expect(await (await db()).count('saves')).toBe(0);
   expect(platform.downloadText).toHaveBeenCalledTimes(1);
 });
 

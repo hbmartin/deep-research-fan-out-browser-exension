@@ -5,7 +5,7 @@ import { trace } from './diagnostics';
 import { createPlatform } from './platform';
 import {
   classifyDirectoryError, getReportDirectoryConfig, markReportDirectoryNeedsReconnect,
-  markReportDirectoryWriteFailure, queryDirectoryPermission, writeUniqueMarkdown,
+  markReportDirectoryWriteFailure, queryDirectoryPermission, UnverifiedWriteError, writeUniqueMarkdown,
 } from './report-storage';
 import { loadSettings } from './settings';
 import {
@@ -17,6 +17,22 @@ type Outcome = 'saved' | 'uncertain' | 'failed';
 type Lock = <T>(runId: string, operation: () => Promise<T>) => Promise<T>;
 type SaveAction = 'confirm' | 'dismiss' | 'copy' | 'save';
 class Superseded extends Error {}
+
+const MAX_SAVE_ATTEMPTS = 3;
+// Shorter than the one-minute sweep that drives the retries.
+const RETRY_DELAY_MS = 30_000;
+
+/** Spacing attempts keeps worker restarts and unrelated download events from using them up. */
+function attemptIsDue(job: SaveJob): boolean {
+  return job.attemptedAt === undefined || Math.abs(Date.now() - job.attemptedAt) >= RETRY_DELAY_MS;
+}
+
+/** Returns false once the job has no attempts left. */
+function countAttempt(job: SaveJob): boolean {
+  job.attempts = (job.attempts ?? 0) + 1;
+  job.attemptedAt = Date.now();
+  return job.attempts < MAX_SAVE_ATTEMPTS;
+}
 
 function owns(item: ProviderRun | undefined, job: SaveJob): item is ProviderRun {
   return item?.delivery?.attemptId === job.id && item.artifactRevision === job.revision
@@ -88,6 +104,33 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
     void publish().catch((error) => trace('panel.failure', context(job), error));
   }
 
+  // Nothing was written, so a restart must not go looking for a file.
+  async function requeue(job: SaveJob): Promise<void> {
+    job.destination = undefined;
+    job.requestedRelativePath = undefined;
+    job.actualRelativePath = undefined;
+    job.downloadId = undefined;
+    job.downloadUrl = undefined;
+    await lock(job.runId, async () => {
+      const run = await getRun(job.runId);
+      const item = run?.providerRuns[job.provider];
+      if (!run || !owns(item, job)) throw new Superseded();
+      item.delivery = projection(job, 'queued');
+      await putRun(run, [job]);
+    });
+  }
+
+  async function retry(job: SaveJob): Promise<void> {
+    if (!countAttempt(job)) {
+      await finish(job, 'failed');
+      return;
+    }
+    trace('save.retry', { ...context(job), attempt: job.attempts });
+    job.fallbackReason = undefined;
+    await requeue(job);
+    await publish();
+  }
+
   async function finish(job: SaveJob, outcome: Outcome, at = Date.now()) {
     results.set(job.id, { job, outcome, at });
     const applied = await lock(job.runId, async () => {
@@ -136,11 +179,21 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
     const outcome = await createPlatform().downloadState(job.downloadUrl, job.downloadId)
       .catch((error) => {
         trace('save.check_failed', context(job), error);
-        return 'uncertain' as const;
+        return 'missing' as const;
       });
-    if (outcome === 'uncertain') trace('save.download_unverified', context(job));
+    if (outcome === 'saving') return;
+    if (outcome === 'missing') {
+      // The browser may still be loading its history. Completion events also check again.
+      if (!attemptIsDue(job)) return;
+      if (countAttempt(job)) {
+        trace('save.retry', { ...context(job), attempt: job.attempts });
+        await (await db()).put('saves', job);
+        return;
+      }
+    }
     if (outcome === 'failed') trace('save.download_interrupted', context(job));
-    if (outcome !== 'saving') await finish(job, outcome);
+    else if (outcome !== 'saved') trace('save.download_unverified', context(job));
+    await finish(job, outcome === 'missing' ? 'uncertain' : outcome);
   }
 
   async function deliver(job: SaveJob) {
@@ -158,7 +211,7 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
       artifact = buildArtifact(run, item, capture, { includeSourceSnippets: settings.includeSourceSnippets });
     } catch (error) {
       trace('save.prepare_failed', context(job), error);
-      await finish(job, 'failed');
+      await retry(job);
       return;
     }
     const filename = capture ? `${job.provider}.md` : `FAILED-${job.provider}.md`;
@@ -181,25 +234,29 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
         void update.catch((error) => trace('save.check_failed', context(job), error));
       };
       if (await queryDirectoryPermission(config.handle) === 'granted') {
+        let paths: Awaited<ReturnType<typeof writeUniqueMarkdown>> | undefined;
         try {
-          const paths = await writeUniqueMarkdown(config.handle, run.reportFolder, filename, artifact, async (path) => {
+          paths = await writeUniqueMarkdown(config.handle, run.reportFolder, filename, artifact, async (path) => {
             job.destination = 'directory';
             job.actualRelativePath = path;
             job.requestedRelativePath = `${run.reportFolder}/${filename}`;
             await authorize();
           });
-          Object.assign(job, paths);
         } catch (error) {
           if (startError) throw error;
-          trace('save.folder_failed', context(job), error);
-          job.fallbackReason = classifyDirectoryError(error);
-          if (started) {
+          const unverified = error instanceof UnverifiedWriteError;
+          const reason = unverified ? error.cause : error;
+          trace('save.folder_failed', context(job), reason);
+          job.fallbackReason = classifyDirectoryError(reason);
+          if (unverified) {
             markProblem();
             await finish(job, 'uncertain');
             return;
           }
+          if (started) await requeue(job);
         }
-        if (started) {
+        if (paths) {
+          Object.assign(job, paths);
           if (await finish(job, 'saved')) {
             await markReportDirectoryNeedsReconnect(config, false).catch(() => undefined);
           }
@@ -219,8 +276,12 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
     } catch (error) {
       if (startError) throw error;
       trace('save.download_failed', context(job), error);
-      return finish(job, 'failed');
+      await retry(job);
+      return;
     }
+    // Looking for the finished download gets its own attempts.
+    job.attempts = undefined;
+    job.attemptedAt = undefined;
     // The blob URL is already durable if the ID write or this worker fails.
     await (await db()).put('saves', job).catch((error) => trace('save.receipt_failed', context(job), error));
     await verify(job);
@@ -233,7 +294,7 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
       const result = results.get(id);
       if (result) await finish(result.job, result.outcome, result.at);
       else if (job.destination) await verify(job);
-      else await deliver(job);
+      else if (attemptIsDue(job)) await deliver(job);
     } catch (error) {
       if (error instanceof Superseded) {
         trace('save.superseded', context(job));

@@ -80,6 +80,12 @@ describe('download evidence', () => {
     const search = vi.fn(async () => [{ id: 42, url: 'blob:other', filename: 'gemini.md', state: 'complete' }]);
     vi.stubGlobal('browser', { downloads: { search } });
     const { createPlatform } = await import('../src/platform');
-    expect(await createPlatform().downloadState('blob:exact', 42)).toBe('uncertain');
+    expect(await createPlatform().downloadState('blob:exact', 42)).toBe('missing');
+  });
+
+  it('separates an absent history item from a download whose file is gone', async () => {
+    vi.stubGlobal('browser', { downloads: { search: vi.fn(async () => []) } });
+    const { createPlatform } = await import('../src/platform');
+    expect(await createPlatform().downloadState('blob:exact', 42)).toBe('missing');
   });
 });

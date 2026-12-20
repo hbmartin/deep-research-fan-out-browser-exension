@@ -42,7 +42,8 @@ vi.mock('../src/platform', () => ({
   sendTabEvent: platform.sendTabEvent,
 }));
 
-vi.mock('../src/report-storage', () => ({
+vi.mock('../src/report-storage', async (importOriginal) => ({
+  UnverifiedWriteError: (await importOriginal<typeof import('../src/report-storage')>()).UnverifiedWriteError,
   classifyDirectoryError: () => 'write_failed',
   getReportDirectoryConfig: async () => reportStorage.config,
   markReportDirectoryNeedsReconnect: reportStorage.markNeedsReconnect,
@@ -56,6 +57,7 @@ vi.mock('../src/report-storage', () => ({
 }));
 
 import { coordinatorTestHooks } from '../src/coordinator';
+import { UnverifiedWriteError } from '../src/report-storage';
 
 async function saveAgain(runId: string, provider: ProviderId) {
   await coordinatorTestHooks.saves.change(runId, provider, 'save');
@@ -348,9 +350,37 @@ describe('coordinator run guards', () => {
     });
   });
 
-  it('does not start a second copy when the directory write may already have started', async () => {
+  it('saves to Downloads when the connected folder rejects the write before anything is saved', async () => {
     reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
-    reportStorage.writeUniqueMarkdown.mockRejectedValueOnce(new Error('disk full'));
+    reportStorage.writeUniqueMarkdown.mockRejectedValue(new Error('disk full'));
+    const stored = run({ grok: provider('grok', 643, 'failed') });
+    await putRun(stored);
+    const database = await openDB('deep-research-fan-out', 4);
+    let recorded: unknown;
+    platform.downloadText.mockImplementationOnce(async () => {
+      recorded = (await database.getAll('saves')).find((job) => job.runId === stored.id);
+      return 12;
+    });
+
+    await saveAgain(stored.id, 'grok');
+    database.close();
+
+    const path = `${stored.downloadFolder}/FAILED-grok.md`;
+    expect(platform.downloadText).toHaveBeenCalledExactlyOnceWith(path, expect.any(String));
+    // A restart here must check the download, not report the abandoned folder write.
+    expect(recorded).toMatchObject({ destination: 'downloads', requestedRelativePath: path, downloadUrl: expect.any(String) });
+    expect(recorded).not.toHaveProperty('actualRelativePath', expect.any(String));
+    const saved = (await getRun(stored.id))?.providerRuns.grok;
+    expect(saved?.delivery).toMatchObject({ state: 'saved', destination: 'downloads', path });
+    expect(saved?.saveReceipt).toMatchObject({ destination: 'downloads', fallbackReason: 'write_failed', downloadId: 12 });
+    expect(saved?.saveReceipt?.actualRelativePath).toBeUndefined();
+    expect(reportStorage.markWriteFailure).toHaveBeenCalledWith(reportStorage.config);
+    expect(platform.notify).not.toHaveBeenCalled();
+  });
+
+  it('does not start a second copy when the directory write may already have finished', async () => {
+    reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+    reportStorage.writeUniqueMarkdown.mockRejectedValueOnce(new UnverifiedWriteError(new Error('disk full')));
     platform.downloadText.mockRejectedValueOnce(new Error('downloads unavailable'));
     const stored = run({ grok: provider('grok', 64, 'failed') });
     await putRun(stored);
@@ -1703,6 +1733,9 @@ describe('coordinator run guards', () => {
     chatgpt.captureReviewPending = true;
     const stored = run({ chatgpt }, 'complete');
     stored.completedAt = Date.now();
+    const path = `${stored.downloadFolder}/FAILED-chatgpt.md`;
+    chatgpt.delivery = { attemptId: 'old', state: 'uncertain', destination: 'downloads', path };
+    chatgpt.saveReceipt = { destination: 'downloads', requestedRelativePath: path, savedAt: 1 };
     const id = `${stored.id}:chatgpt`;
     try {
       await putRun(stored);
@@ -1721,12 +1754,24 @@ describe('coordinator run guards', () => {
         type: 'provider:discard-blocked-job', runId: stored.id, provider: 'chatgpt',
       }, {})).resolves.toEqual({ ok: true });
 
-      expect((await getRun(stored.id))?.providerRuns.chatgpt).toMatchObject({
+      const resumed = (await getRun(stored.id))?.providerRuns.chatgpt;
+      expect(resumed).toMatchObject({
         status: 'capturing', captureRecoveryPending: undefined, captureReviewPending: undefined,
       });
+      // The old failure file says nothing about a provider that is running again.
+      expect(resumed?.delivery).toBeUndefined();
+      expect(resumed?.saveReceipt).toBeUndefined();
       expect(platform.sendTabEvent).toHaveBeenCalledWith(90928, expect.objectContaining({
         type: 'content:start', runId: stored.id, resumeOnly: true,
       }));
+
+      await expect(coordinatorTestHooks.handleRequest({
+        type: 'provider:end', runId: stored.id, provider: 'chatgpt',
+      }, {})).resolves.toEqual({ ok: true });
+      await coordinatorTestHooks.saves.idle();
+      expect(await getRun(stored.id)).toMatchObject({
+        status: 'complete', completedAt: stored.completedAt, providerRuns: { chatgpt: { status: 'abandoned' } },
+      });
     } finally { await deleteJob(id); }
   });
 

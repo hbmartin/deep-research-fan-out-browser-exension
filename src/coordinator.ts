@@ -1533,6 +1533,9 @@ async function resumeProviderAfterRecoveryRemoval(
       current.status = 'capturing';
       current.statusDetail = 'Retained report recovery was cleared; monitoring resumed.';
       current.completedAt = undefined;
+      // Both describe the failure file, not the provider that is running again.
+      current.delivery = undefined;
+      current.saveReceipt = undefined;
       storedRun.status = deriveRunStatus(storedRun);
       return true;
     });
