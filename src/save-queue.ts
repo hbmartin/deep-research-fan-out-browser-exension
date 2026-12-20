@@ -4,7 +4,7 @@ import { db, getCapture, getRun, newSave, putRun } from './db';
 import { trace } from './diagnostics';
 import { createPlatform } from './platform';
 import {
-  classifyDirectoryError, getReportDirectoryConfig, markReportDirectoryNeedsReconnect,
+  classifyDirectoryError, getReportDirectoryConfig, isReportFileEmpty, markReportDirectoryNeedsReconnect,
   markReportDirectoryWriteFailure, queryDirectoryPermission, UnverifiedWriteError, writeUniqueMarkdown,
 } from './report-storage';
 import { loadSettings } from './settings';
@@ -39,6 +39,13 @@ function context(job: SaveJob) {
 
 function projection(job: SaveJob, state: FileDelivery['state']): FileDelivery {
   return { attemptId: job.id, state, destination: job.destination, path: job.actualRelativePath ?? job.requestedRelativePath };
+}
+
+/** A report always has content, so an empty file proves that an interrupted folder write never saved it. */
+async function folderWriteIsEmpty(job: SaveJob): Promise<boolean> {
+  if (job.destination !== 'directory' || !job.actualRelativePath) return false;
+  const config = await getReportDirectoryConfig().catch(() => undefined);
+  return config !== undefined && isReportFileEmpty(config.handle, job.actualRelativePath);
 }
 
 export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
@@ -109,12 +116,18 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
     job.lookupAttempts = undefined;
     job.lookupAttemptedAt = undefined;
     pendingRequeues.set(job.id, job);
-    await lock(job.runId, async () => {
+    const commit = () => lock(job.runId, async () => {
       const run = await getRun(job.runId);
       const item = run?.providerRuns[job.provider];
       if (!run || !owns(item, job)) throw new Superseded();
       item.delivery = projection(job, 'queued');
       await putRun(run, [job]);
+    });
+    // The worker may stop before the next sweep, and this update exists only in its memory.
+    await commit().catch((error) => {
+      if (error instanceof Superseded) throw error;
+      trace('save.receipt_failed', context(job), error);
+      return commit();
     });
     pendingRequeues.delete(job.id);
   }
@@ -295,7 +308,8 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
     } catch (error) {
       if (startError) throw error;
       trace('save.download_failed', context(job), error);
-      job.fallbackReason = folderFailure;
+      // Neither destination worked, so the next attempt starts with the folder again.
+      job.fallbackReason = undefined;
       await retry(job);
       return;
     }
@@ -321,6 +335,11 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
       }
       if (queued) {
         await requeue(queued);
+        await publish();
+      } else if (await folderWriteIsEmpty(job)) {
+        job.fallbackReason = 'write_failed';
+        trace('save.fallback', { ...context(job), reason: job.fallbackReason });
+        await requeue(job);
         await publish();
       }
       if (job.destination) await verify(job);

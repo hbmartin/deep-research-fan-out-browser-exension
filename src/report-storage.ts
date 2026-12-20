@@ -131,6 +131,17 @@ async function isEmpty(file: FileSystemFileHandle): Promise<boolean> {
   catch { return false; }
 }
 
+/** Whether a file recorded before an earlier write still has no content. Any doubt returns false. */
+export async function isReportFileEmpty(root: FileSystemDirectoryHandle, relativePath: string): Promise<boolean> {
+  try {
+    const parts = pathParts(relativePath);
+    const filename = parts.pop()!;
+    let directory = root;
+    for (const part of parts) directory = await directory.getDirectoryHandle(part);
+    return await isEmpty(await directory.getFileHandle(filename));
+  } catch { return false; }
+}
+
 async function reserveFile(
   directory: FileSystemDirectoryHandle, folder: string, requested: string,
   beforeCreate?: (path: string) => Promise<void>,

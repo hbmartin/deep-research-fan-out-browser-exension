@@ -21,9 +21,9 @@ A run finishes when every provider has a stored outcome. **Copy** works as soon 
 
 New reports and their automatic save requests share one IndexedDB transaction. Upgrading from database version 3 preserves history, pending captures and the selected folder. Linking an existing report never queues a download. **Save again** requests a separate copy explicitly.
 
-If a save fails before anything is written, the extension tries again on its one-minute checks and reports a failure after three attempts. A started download gets its own checks. If three spaced checks find no matching download, the extension asks you to check the file.
+If a save fails before anything is written, the extension tries again on its one-minute checks and reports a failure after three attempts. Each attempt starts with the connected folder, then uses Downloads. If both keep failing, each attempt can leave an empty file in the folder. A started download gets its own checks. If three spaced checks find no matching download, the extension asks you to check the file.
 
-After a restart, the extension resumes queued work and checks each started download against its unique browser URL. A missing history item or an interrupted folder write can leave the outcome unclear. Check the destination shown in history. **I found it** records your confirmation, **Save another copy** starts a new attempt, and **Dismiss** leaves an unverified entry without another warning.
+After a restart, the extension resumes queued work and checks each started download against its unique browser URL. If an interrupted folder write left an empty file, the report goes to Downloads. A missing history item or any other interrupted folder write can leave the outcome unclear. Check the destination shown in history. **I found it** records your confirmation, **Save another copy** starts a new attempt, and **Dismiss** leaves an unverified entry without another warning.
 
 ## Debugging capture and save failures
 

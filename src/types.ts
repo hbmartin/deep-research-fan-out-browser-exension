@@ -47,6 +47,7 @@ export interface SaveJob {
   requestedRelativePath?: string;
   actualRelativePath?: string;
   // On a queued job, this records a failed folder write. Downloads is next.
+  // It is cleared if Downloads fails too, so the next attempt starts with the folder.
   fallbackReason?: ArtifactSaveFallbackReason;
   downloadId?: number;
   downloadUrl?: string;

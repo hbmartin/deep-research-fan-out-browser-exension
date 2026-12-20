@@ -4,6 +4,7 @@ import {
   classifyDirectoryError,
   createNestedDirectory,
   isDirectoryPickerSupported,
+  isReportFileEmpty,
   queryDirectoryPermission,
   uniqueFilename,
   UnverifiedWriteError,
@@ -171,6 +172,36 @@ describe('chosen-folder report storage', () => {
 
     await expect(writeUniqueMarkdown(root, 'run', 'chatgpt.md', '# report')).rejects.toThrow('disk full');
     expect(directory.files.get('chatgpt.md')).toBe('written by another process');
+  });
+
+  it.each([
+    { state: 'empty', path: 'year/run-folder/empty.md', empty: true },
+    { state: 'written', path: 'year/run-folder/written.md', empty: false },
+    { state: 'missing', path: 'year/run-folder/missing.md', empty: false },
+    { state: 'in a missing folder', path: 'year/other-run/empty.md', empty: false },
+    { state: 'outside the folder', path: '../empty.md', empty: false },
+  ])('reports whether a file that is $state is empty without creating anything', async ({ path, empty }) => {
+    const root = new MemoryDirectory();
+    const handle = root as unknown as FileSystemDirectoryHandle;
+    const folder = await createNestedDirectory(handle, 'year/run-folder') as unknown as MemoryDirectory;
+    folder.files.set('empty.md', '');
+    folder.files.set('written.md', '# report');
+
+    await expect(isReportFileEmpty(handle, path)).resolves.toBe(empty);
+    expect([...folder.files]).toEqual([['empty.md', ''], ['written.md', '# report']]);
+    expect([...root.directories.keys()]).toEqual(['year']);
+    expect([...root.directories.get('year')!.directories.keys()]).toEqual(['run-folder']);
+  });
+
+  it('does not call a file empty when it cannot be read', async () => {
+    const root = new MemoryDirectory() as unknown as FileSystemDirectoryHandle;
+    const folder = await createNestedDirectory(root, 'run') as unknown as MemoryDirectory;
+    folder.files.set('chatgpt.md', '');
+    const getFileHandle = folder.getFileHandle.bind(folder);
+    folder.getFileHandle = async (name, options) => Object.assign(await getFileHandle(name, options), {
+      getFile: async () => { throw Object.assign(new Error('denied'), { name: 'NotAllowedError' }); },
+    });
+    await expect(isReportFileEmpty(root, 'run/chatgpt.md')).resolves.toBe(false);
   });
 
   it('classifies permission, missing-handle, and general write failures', () => {
