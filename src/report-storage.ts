@@ -126,14 +126,9 @@ export async function uniqueFilename(directory: FileSystemDirectoryHandle, reque
 // prevent a different version from reserving its own filename.
 const reservations = new Map<string, Promise<void>>();
 
-/** Whether the target is still 0 bytes. The empty file left by a failed write is removed. */
-async function discardIfEmpty(
-  directory: FileSystemDirectoryHandle, filename: string, file: FileSystemFileHandle,
-): Promise<boolean> {
-  try { if ((await file.getFile()).size !== 0) return false; }
+async function isEmpty(file: FileSystemFileHandle): Promise<boolean> {
+  try { return (await file.getFile()).size === 0; }
   catch { return false; }
-  await directory.removeEntry(filename).catch(() => undefined);
-  return true;
 }
 
 async function reserveFile(
@@ -180,8 +175,9 @@ export async function writeUniqueMarkdown(
     await writable.close();
   } catch (error) {
     if (writable && typeof writable.abort === 'function') await writable.abort().catch(() => undefined);
-    const empty = await discardIfEmpty(directory, filename, file);
-    throw closing && !empty ? new UnverifiedWriteError(error) : error;
+    // The target may be shared with outside writers. Leave the directory entry in place.
+    if (closing && !await isEmpty(file)) throw new UnverifiedWriteError(error);
+    throw error;
   }
   return {
     requestedRelativePath: `${relativeFolder}/${requestedFilename}`,

@@ -46,12 +46,16 @@ export interface SaveJob {
   destination?: ArtifactSaveDestination;
   requestedRelativePath?: string;
   actualRelativePath?: string;
+  // On a queued job, this records a failed folder write. Downloads is next.
   fallbackReason?: ArtifactSaveFallbackReason;
   downloadId?: number;
   downloadUrl?: string;
-  /** Counted tries of the current stage: delivering the file, then finding its download. */
+  /** Failures before a delivery started. */
   attempts?: number;
   attemptedAt?: number;
+  /** Spaced misses while verifying a download. */
+  lookupAttempts?: number;
+  lookupAttemptedAt?: number;
 }
 
 export interface ArtifactSaveReceipt {

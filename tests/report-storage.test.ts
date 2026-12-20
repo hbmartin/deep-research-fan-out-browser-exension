@@ -93,7 +93,7 @@ describe('chosen-folder report storage', () => {
     expect(runDirectory.closeCount).toBe(1);
   });
 
-  it.each(['open', 'write', 'close'] as const)('removes its own empty file after a failed %s so a retry can reuse the name', async (stage) => {
+  it.each(['open', 'write', 'close'] as const)('leaves the empty file after a failed %s and numbers a later write', async (stage) => {
     const root = new MemoryDirectory();
     const runDirectory = await createNestedDirectory(
       root as unknown as FileSystemDirectoryHandle, 'year/run-folder',
@@ -105,13 +105,14 @@ describe('chosen-folder report storage', () => {
     ).catch((reason: unknown) => reason);
     expect(error).toMatchObject({ message: 'disk full' });
     expect(error).not.toBeInstanceOf(UnverifiedWriteError);
-    expect([...runDirectory.files.keys()]).toEqual([]);
+    expect(runDirectory.files.get('chatgpt.md')).toBe('');
 
     runDirectory.fail = undefined;
     await expect(writeUniqueMarkdown(
       root as unknown as FileSystemDirectoryHandle, 'year/run-folder', 'chatgpt.md', '# report',
-    )).resolves.toMatchObject({ actualRelativePath: 'year/run-folder/chatgpt.md' });
-    expect(runDirectory.files.get('chatgpt.md')).toBe('# report');
+    )).resolves.toMatchObject({ actualRelativePath: 'year/run-folder/chatgpt (1).md' });
+    expect(runDirectory.files.get('chatgpt.md')).toBe('');
+    expect(runDirectory.files.get('chatgpt (1).md')).toBe('# report');
   });
 
   it.each(['has content', 'cannot be read back'])('reports an unverified write if close fails and the file %s', async (state) => {
@@ -134,22 +135,42 @@ describe('chosen-folder report storage', () => {
     expect(runDirectory.files.get('chatgpt.md')).toBe('# report');
   });
 
-  it('never deletes a colliding user file that appears between name selection and a failed write', async () => {
+  it.each(['', 'user content'])('keeps a colliding user file containing %j when the write fails', async (content) => {
     const root = new MemoryDirectory();
     const runDirectory = await createNestedDirectory(
       root as unknown as FileSystemDirectoryHandle, 'year/run-folder',
     ) as unknown as MemoryDirectory;
     const getFileHandle = runDirectory.getFileHandle.bind(runDirectory);
     runDirectory.getFileHandle = async (name, options) => {
-      if (options?.create) runDirectory.files.set(name, 'user content');
+      if (options?.create) runDirectory.files.set(name, content);
       return getFileHandle(name, options);
     };
     runDirectory.fail = 'write';
 
     await expect(writeUniqueMarkdown(
-      root as unknown as FileSystemDirectoryHandle, 'year/run-folder', 'chatgpt.md', '# report',
+      root as unknown as FileSystemDirectoryHandle, 'year/run-folder', 'chatgpt.md', '# report', async () => undefined,
     )).rejects.toThrow('disk full');
-    expect(runDirectory.files.get('chatgpt.md')).toBe('user content');
+    expect(runDirectory.files.get('chatgpt.md')).toBe(content);
+  });
+
+  it('keeps content written by someone else after the failed close reads an empty file', async () => {
+    const root = new MemoryDirectory() as unknown as FileSystemDirectoryHandle;
+    const directory = await createNestedDirectory(root, 'run') as unknown as MemoryDirectory;
+    directory.fail = 'close';
+    const getFileHandle = directory.getFileHandle.bind(directory);
+    directory.getFileHandle = async (name, options) => {
+      const handle = await getFileHandle(name, options);
+      const read = handle.getFile.bind(handle);
+      handle.getFile = async () => {
+        const snapshot = await read();
+        directory.files.set(name, 'written by another process');
+        return snapshot;
+      };
+      return handle;
+    };
+
+    await expect(writeUniqueMarkdown(root, 'run', 'chatgpt.md', '# report')).rejects.toThrow('disk full');
+    expect(directory.files.get('chatgpt.md')).toBe('written by another process');
   });
 
   it('classifies permission, missing-handle, and general write failures', () => {

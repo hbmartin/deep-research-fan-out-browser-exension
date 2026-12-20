@@ -9,7 +9,7 @@ A local-first WXT extension that launches the same query in the deep-research mo
 
 Both targets provide the address-bar keyword `dr`, side panel/sidebar dashboard, parallel tab groups, research-mode safety checks, completion notifications, Markdown capture, history, re-run, and settings import/export.
 
-On Chromium, Options can connect a report destination through the File System Access API. The directory handle stays in local IndexedDB. The background worker uses the folder only when permission is already granted. Firefox uses Downloads, as does Chromium if the folder is unavailable or rejects the write before the report is saved. Downloads are organized as `<downloadRoot>/<48-character-query-slug>-<first-8-run-id>/`, while a connected directory receives the same run folder directly. Existing files are preserved with numbered copies.
+On Chromium, Options can connect a report destination through the File System Access API. The directory handle stays in local IndexedDB. The background worker uses the folder only when permission is already granted. Firefox uses Downloads, as does Chromium if the folder is unavailable or rejects the write before the report is saved. A failed folder write can leave an empty file in the connected folder while the full report goes to Downloads. Downloads are organized as `<downloadRoot>/<48-character-query-slug>-<first-8-run-id>/`, while a connected directory receives the same run folder directly. Existing files are preserved with numbered copies.
 
 Grok captures the complete Sources sidebar into a search index and globally deduplicated source catalog. Source titles and URLs are always included; snippets and outbound links are enabled by default and can be disabled in Options. If Grok reports more results than the extension can capture, the available sources are still saved with an explicit warning and degraded status.
 
@@ -21,7 +21,7 @@ A run finishes when every provider has a stored outcome. **Copy** works as soon 
 
 New reports and their automatic save requests share one IndexedDB transaction. Upgrading from database version 3 preserves history, pending captures and the selected folder. Linking an existing report never queues a download. **Save again** requests a separate copy explicitly.
 
-If a save fails before anything is written, the extension tries again on its one-minute checks and reports a failure after three attempts. It also looks for a started download three times before asking you to check the file.
+If a save fails before anything is written, the extension tries again on its one-minute checks and reports a failure after three attempts. A started download gets its own checks. If three spaced checks find no matching download, the extension asks you to check the file.
 
 After a restart, the extension resumes queued work and checks each started download against its unique browser URL. A missing history item or an interrupted folder write can leave the outcome unclear. Check the destination shown in history. **I found it** records your confirmation, **Save another copy** starts a new attempt, and **Dismiss** leaves an unverified entry without another warning.
 

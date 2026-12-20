@@ -1858,7 +1858,10 @@ export function startCoordinator(): void {
   void registerCopyCurrentContextMenu();
   browser.runtime.onInstalled.addListener(() => { void registerCopyCurrentContextMenu(); });
   browser.downloads.onChanged.addListener((delta) => {
-    if (delta.state?.current) void saves.resume(delta.id).catch((error) => trace('save.worker_failed', {}, error));
+    const state = delta.state?.current;
+    if (state === 'complete' || state === 'interrupted') {
+      void saves.resume(delta.id).catch((error) => trace('save.worker_failed', {}, error));
+    }
   });
   browser.runtime.onStartup.addListener(() => { void reconcileRuns(); });
   browser.alarms.onAlarm.addListener((alarm) => { if (alarm.name === ALARM_NAME) void reconcileRuns(); });

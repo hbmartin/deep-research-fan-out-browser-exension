@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { coordinatorTestHooks as hooks } from '../src/coordinator';
 import { db, commitCaptureJob, getCapture, getJob, getRun, putJob, putRun } from '../src/db';
 import { MAX_EVENTS, readDiagnostics, trace } from '../src/diagnostics';
-import type { CaptureJob, ProviderId, Run } from '../src/types';
+import type { CaptureJob, ProviderId, Run, SaveJob } from '../src/types';
 
 const platform = vi.hoisted(() => ({
   readClipboard: vi.fn<() => Promise<string>>(),
@@ -95,7 +95,7 @@ function fixture(tabId: number, provider: ProviderId = 'gemini', citations = 1) 
   return { run, job, seed };
 }
 
-function rejectWrites(shouldFail: (store: string, value: Run | CaptureJob) => boolean) {
+function rejectWrites(shouldFail: (store: string, value: Run | CaptureJob | SaveJob) => boolean) {
   const original = IDBObjectStore.prototype.put;
   return vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
     if (shouldFail(this.name, value)) throw new DOMException('storage full', 'QuotaExceededError');
@@ -557,6 +557,34 @@ it.each(failureStages)('reports a lasting %s failure once after three attempts a
   expect((await row()).delivery?.state).toBe('saved');
 });
 
+it('retries the queue update after repeated database errors without charging another delivery attempt', async () => {
+  const { save, row } = await enqueueReport();
+  const clock = controlClock();
+  platform.downloadText.mockRejectedValueOnce(new Error('browser refused to start'))
+    .mockRejectedValueOnce(new Error('browser still unavailable'));
+  const fault = rejectWrites((store, value) => store === 'saves' && value.id === save.id
+    && 'destination' in value && value.destination === undefined);
+  try {
+    await hooks.saves.schedule(save.id);
+    await clock.sweep(60_000);
+    await clock.sweep(60_000);
+    expect((await row()).delivery?.state).toBe('saving');
+    expect((await (await db()).get('saves', save.id))?.downloadUrl).toBeDefined();
+    expect(platform.downloadText).toHaveBeenCalledTimes(1);
+    expect(platform.downloadState).not.toHaveBeenCalled();
+  } finally { fault.mockRestore(); }
+
+  await clock.sweep(60_000);
+  expect((await (await db()).get('saves', save.id))).toMatchObject({ attempts: 2, downloadUrl: undefined });
+  expect((await row()).delivery?.state).toBe('queued');
+  expect(platform.downloadState).not.toHaveBeenCalled();
+  await clock.sweep(60_000);
+  expect((await row()).delivery?.state).toBe('saved');
+  expect(platform.downloadText).toHaveBeenCalledTimes(3);
+  expect(platform.downloadState).toHaveBeenCalledTimes(1);
+  expect(fileNotices()).toHaveLength(0);
+});
+
 it('fails at once when the report version behind a save is gone', async () => {
   const { job, save, row } = await enqueueReport();
   await (await db()).delete('captures', job.id);
@@ -597,6 +625,96 @@ it('asks for a check only after three spaced lookups find no download', async ()
   expect((await row()).delivery).toMatchObject({ state: 'uncertain', destination: 'downloads' });
   expect(fileNotices()).toHaveLength(1);
   expect(await (await db()).count('saves')).toBe(0);
+  expect(platform.downloadText).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a fresh lookup budget across restart when the download ID could not be saved', async () => {
+  const { save, row } = await enqueueReport();
+  const clock = controlClock();
+  platform.createBlob.mockRejectedValueOnce(new Error('blob setup failed'))
+    .mockRejectedValueOnce(new Error('blob setup failed'));
+  platform.downloadState.mockResolvedValueOnce('saving').mockResolvedValue('missing');
+  await hooks.saves.schedule(save.id);
+  await clock.sweep(60_000);
+  const fault = rejectWrites((store, value) => store === 'saves' && value.id === save.id
+    && 'downloadId' in value && value.downloadId === 100);
+  try { await clock.sweep(60_000); }
+  finally { fault.mockRestore(); }
+  const started = await (await db()).get('saves', save.id);
+  expect(started).toMatchObject({ attempts: 2, lookupAttempts: 0, downloadUrl: expect.any(String) });
+  expect(started?.downloadId).toBeUndefined();
+
+  hooks.resetBrowserSession();
+  await clock.sweep(60_000);
+  expect(platform.downloadState).toHaveBeenLastCalledWith(started?.downloadUrl, undefined);
+  expect((await row()).delivery?.state).toBe('saving');
+  await clock.sweep(60_000);
+  expect((await row()).delivery?.state).toBe('saving');
+  expect(fileNotices()).toHaveLength(0);
+  await clock.sweep(60_000);
+  expect((await row()).delivery?.state).toBe('uncertain');
+  expect(fileNotices()).toHaveLength(1);
+  expect(platform.downloadText).toHaveBeenCalledTimes(1);
+});
+
+it.each([100, undefined])('verifies a legacy started download with ID %s without starting it again', async (downloadId) => {
+  const { run, save, row } = await enqueueReport();
+  const clock = controlClock();
+  const current = (await getRun(run.id))!;
+  current.providerRuns.chatgpt!.delivery = { attemptId: save.id, destination: 'downloads', state: 'saving' };
+  await putRun(current, [{
+    ...save, destination: 'downloads', downloadUrl: 'blob:test/legacy', downloadId,
+    attempts: 2, attemptedAt: Date.now(),
+  }]);
+  platform.downloadState.mockResolvedValue('missing');
+
+  await clock.sweep(60_000);
+  if (downloadId === undefined) {
+    expect((await row()).delivery?.state).toBe('saving');
+    await clock.sweep(60_000);
+    expect((await row()).delivery?.state).toBe('saving');
+    await clock.sweep(60_000);
+  }
+  expect((await row()).delivery?.state).toBe('uncertain');
+  expect(fileNotices()).toHaveLength(1);
+  expect(platform.downloadText).not.toHaveBeenCalled();
+});
+
+it.each([
+  { event: 'matching', downloadId: 100, state: 'saved', lookups: 4, notices: 0 },
+  { event: 'unrelated', downloadId: 101, state: 'uncertain', lookups: 3, notices: 1 },
+])('handles a $event completion event while the final lookup and event scan overlap', async ({ downloadId, state, lookups, notices }) => {
+  const { save, row } = await enqueueReport();
+  const clock = controlClock();
+  const lookup = gate();
+  platform.downloadState.mockResolvedValueOnce('missing').mockResolvedValueOnce('missing')
+    .mockImplementationOnce(async () => { await lookup.wait; return 'missing'; })
+    .mockResolvedValue('saved');
+  await hooks.saves.schedule(save.id);
+  await clock.sweep(60_000);
+  const database = await db();
+  const started = (await database.get('saves', save.id))!;
+  const sweep = clock.sweep(60_000);
+  try {
+    await vi.waitFor(() => expect(platform.downloadState).toHaveBeenCalledTimes(3));
+    const scan = Promise.withResolvers<SaveJob[]>();
+    const readSaves = vi.spyOn(database, 'getAll').mockReturnValueOnce(scan.promise);
+    const event = hooks.saves.resume(downloadId);
+    try {
+      await vi.waitFor(() => expect(readSaves).toHaveBeenCalledWith('saves'));
+      lookup.release();
+      await sweep;
+      // The event's database scan is still pending at the point of finalization.
+      expect((await row()).delivery?.state).toBe(state);
+    } finally {
+      readSaves.mockRestore();
+      scan.resolve([started]);
+      await event;
+      await hooks.saves.idle();
+    }
+  } finally { lookup.release(); await sweep; }
+  expect(platform.downloadState).toHaveBeenCalledTimes(lookups);
+  expect(fileNotices()).toHaveLength(notices);
   expect(platform.downloadText).toHaveBeenCalledTimes(1);
 });
 

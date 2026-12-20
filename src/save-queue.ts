@@ -23,15 +23,8 @@ const MAX_SAVE_ATTEMPTS = 3;
 const RETRY_DELAY_MS = 30_000;
 
 /** Spacing attempts keeps worker restarts and unrelated download events from using them up. */
-function attemptIsDue(job: SaveJob): boolean {
-  return job.attemptedAt === undefined || Math.abs(Date.now() - job.attemptedAt) >= RETRY_DELAY_MS;
-}
-
-/** Returns false once the job has no attempts left. */
-function countAttempt(job: SaveJob): boolean {
-  job.attempts = (job.attempts ?? 0) + 1;
-  job.attemptedAt = Date.now();
-  return job.attempts < MAX_SAVE_ATTEMPTS;
+function attemptIsDue(attemptedAt: number | undefined): boolean {
+  return attemptedAt === undefined || Math.abs(Date.now() - attemptedAt) >= RETRY_DELAY_MS;
 }
 
 function owns(item: ProviderRun | undefined, job: SaveJob): item is ProviderRun {
@@ -50,9 +43,11 @@ function projection(job: SaveJob, state: FileDelivery['state']): FileDelivery {
 
 export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
   const active = new Map<string, Promise<void>>();
-  // If IndexedDB temporarily rejects a receipt, only repeat the database mutation.
+  // Retain known outcomes in this worker while IndexedDB refuses the transition.
   const results = new Map<string, { job: SaveJob; outcome: Outcome; at: number }>();
+  const pendingRequeues = new Map<string, SaveJob>();
   const recheck = new Set<string>();
+  const downloadLookups = new Map<string, { downloadId?: number; changed: boolean }>();
 
   async function change(runId: string, provider: ProviderId, action: SaveAction, attemptId?: string) {
     const job = await lock(runId, async () => {
@@ -111,6 +106,9 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
     job.actualRelativePath = undefined;
     job.downloadId = undefined;
     job.downloadUrl = undefined;
+    job.lookupAttempts = undefined;
+    job.lookupAttemptedAt = undefined;
+    pendingRequeues.set(job.id, job);
     await lock(job.runId, async () => {
       const run = await getRun(job.runId);
       const item = run?.providerRuns[job.provider];
@@ -118,15 +116,17 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
       item.delivery = projection(job, 'queued');
       await putRun(run, [job]);
     });
+    pendingRequeues.delete(job.id);
   }
 
   async function retry(job: SaveJob): Promise<void> {
-    if (!countAttempt(job)) {
+    job.attempts = (job.attempts ?? 0) + 1;
+    job.attemptedAt = Date.now();
+    if (job.attempts >= MAX_SAVE_ATTEMPTS) {
       await finish(job, 'failed');
       return;
     }
     trace('save.retry', { ...context(job), attempt: job.attempts });
-    job.fallbackReason = undefined;
     await requeue(job);
     await publish();
   }
@@ -171,22 +171,40 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
 
   async function verify(job: SaveJob) {
     trace('save.verify', context(job));
-    if (!job.downloadUrl) {
+    const downloadUrl = job.downloadUrl;
+    if (!downloadUrl) {
       trace('save.folder_unverified', context(job));
       await finish(job, 'uncertain');
       return;
     }
-    const outcome = await createPlatform().downloadState(job.downloadUrl, job.downloadId)
+    const checkDownload = () => createPlatform().downloadState(downloadUrl, job.downloadId)
       .catch((error) => {
         trace('save.check_failed', context(job), error);
         return 'missing' as const;
       });
+    const lookup = { downloadId: job.downloadId, changed: false };
+    downloadLookups.set(job.id, lookup);
+    let outcome: Awaited<ReturnType<typeof checkDownload>>;
+    try {
+      outcome = await checkDownload();
+      if (outcome === 'missing' && lookup.changed) outcome = await checkDownload();
+    } finally {
+      downloadLookups.delete(job.id);
+    }
     if (outcome === 'saving') return;
     if (outcome === 'missing') {
+      if (job.lookupAttempts === undefined) {
+        // Older jobs with an ID used the same counter after resetting it on start.
+        // A URL alone gives no evidence about which stage used the old counter.
+        job.lookupAttempts = job.downloadId === undefined ? 0 : job.attempts ?? 0;
+        if (job.downloadId !== undefined) job.lookupAttemptedAt = job.attemptedAt;
+      }
       // The browser may still be loading its history. Completion events also check again.
-      if (!attemptIsDue(job)) return;
-      if (countAttempt(job)) {
-        trace('save.retry', { ...context(job), attempt: job.attempts });
+      if (!attemptIsDue(job.lookupAttemptedAt)) return;
+      job.lookupAttempts += 1;
+      job.lookupAttemptedAt = Date.now();
+      if (job.lookupAttempts < MAX_SAVE_ATTEMPTS) {
+        trace('save.retry', { ...context(job), attempt: job.lookupAttempts });
         await (await db()).put('saves', job);
         return;
       }
@@ -215,17 +233,16 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
       return;
     }
     const filename = capture ? `${job.provider}.md` : `FAILED-${job.provider}.md`;
-    const config = await getReportDirectoryConfig().catch((error) => {
+    let folderFailure = job.fallbackReason;
+    const config = folderFailure === undefined ? await getReportDirectoryConfig().catch((error) => {
       job.fallbackReason = 'directory_unavailable';
       trace('save.fallback', context(job), error);
       return undefined;
-    });
-    let started = false;
+    }) : undefined;
     let startError = false;
     const authorize = async () => {
       try { await begin(job); }
       catch (error) { startError = true; throw error; }
-      started = true;
     };
     if (config) {
       const markProblem = () => {
@@ -253,7 +270,7 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
             await finish(job, 'uncertain');
             return;
           }
-          if (started) await requeue(job);
+          folderFailure = job.fallbackReason;
         }
         if (paths) {
           Object.assign(job, paths);
@@ -265,38 +282,52 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
       } else job.fallbackReason = 'permission_required';
       trace('save.fallback', { ...context(job), reason: job.fallbackReason });
       markProblem();
+      if (folderFailure !== undefined) await requeue(job);
     }
     job.destination = 'downloads';
     job.requestedRelativePath = `${run.downloadFolder}/${filename}`;
     try {
       job.downloadId = await createPlatform().downloadText(job.requestedRelativePath, artifact, async (url) => {
         job.downloadUrl = url;
+        job.lookupAttempts = 0;
         await authorize();
       });
     } catch (error) {
       if (startError) throw error;
       trace('save.download_failed', context(job), error);
+      job.fallbackReason = folderFailure;
       await retry(job);
       return;
     }
-    // Looking for the finished download gets its own attempts.
-    job.attempts = undefined;
-    job.attemptedAt = undefined;
     // The blob URL is already durable if the ID write or this worker fails.
     await (await db()).put('saves', job).catch((error) => trace('save.receipt_failed', context(job), error));
     await verify(job);
   }
 
   async function process(id: string) {
-    const job = await (await db()).get('saves', id);
-    if (!job) return;
+    const stored = await (await db()).get('saves', id);
+    if (!stored) {
+      pendingRequeues.delete(id);
+      results.delete(id);
+      return;
+    }
+    const queued = pendingRequeues.get(id);
+    const job = queued ?? stored;
     try {
       const result = results.get(id);
-      if (result) await finish(result.job, result.outcome, result.at);
-      else if (job.destination) await verify(job);
-      else if (attemptIsDue(job)) await deliver(job);
+      if (result) {
+        await finish(result.job, result.outcome, result.at);
+        return;
+      }
+      if (queued) {
+        await requeue(queued);
+        await publish();
+      }
+      if (job.destination) await verify(job);
+      else if (attemptIsDue(job.attemptedAt)) await deliver(job);
     } catch (error) {
       if (error instanceof Superseded) {
+        pendingRequeues.delete(id);
         trace('save.superseded', context(job));
         await (await db()).delete('saves', id);
         return;
@@ -325,6 +356,12 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
   }
 
   async function resume(downloadId?: number) {
+    if (downloadId !== undefined) {
+      // Signal active lookups before the asynchronous scan can race with finalization.
+      for (const lookup of downloadLookups.values()) {
+        if (lookup.downloadId === undefined || lookup.downloadId === downloadId) lookup.changed = true;
+      }
+    }
     for (const job of await (await db()).getAll('saves')) {
       if (downloadId !== undefined) {
         if (!job.downloadUrl || (job.downloadId !== undefined && job.downloadId !== downloadId)) continue;
@@ -337,6 +374,12 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
   return {
     change, schedule, resume,
     async idle() { while (active.size) await Promise.all(active.values()); },
-    reset() { active.clear(); results.clear(); recheck.clear(); },
+    reset() {
+      active.clear();
+      results.clear();
+      pendingRequeues.clear();
+      recheck.clear();
+      downloadLookups.clear();
+    },
   };
 }

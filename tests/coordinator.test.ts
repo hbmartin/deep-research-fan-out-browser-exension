@@ -378,6 +378,39 @@ describe('coordinator run guards', () => {
     expect(platform.notify).not.toHaveBeenCalled();
   });
 
+  it.each(['requeue', 'download authorization'] as const)(
+    'continues to Downloads when IndexedDB temporarily rejects %s after a known folder failure', async (stage) => {
+      reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+      reportStorage.writeUniqueMarkdown.mockRejectedValueOnce(new Error('disk full'));
+      const stored = run({ grok: provider('grok', 654, 'failed') });
+      await putRun(stored);
+      const currentProvider = async () => (await getRun(stored.id))?.providerRuns.grok;
+      const original = IDBObjectStore.prototype.put;
+      const fault = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+        const destination = stage === 'requeue' ? undefined : 'downloads';
+        if (this.name === 'saves' && value.runId === stored.id
+          && value.fallbackReason === 'write_failed' && value.destination === destination) {
+          throw new DOMException('temporary quota failure', 'QuotaExceededError');
+        }
+        return original.call(this, value, key);
+      });
+      try {
+        await saveAgain(stored.id, 'grok');
+        expect(platform.downloadText).not.toHaveBeenCalled();
+        expect((await currentProvider())?.delivery?.state).toBe(stage === 'requeue' ? 'saving' : 'queued');
+      } finally { fault.mockRestore(); }
+
+      // Once the queue update has committed, a restart still goes straight to Downloads.
+      if (stage === 'download authorization') coordinatorTestHooks.resetBrowserSession();
+      await coordinatorTestHooks.saves.resume();
+      await coordinatorTestHooks.saves.idle();
+      expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(1);
+      expect(platform.downloadText).toHaveBeenCalledExactlyOnceWith(`${stored.downloadFolder}/FAILED-grok.md`, expect.any(String));
+      expect((await currentProvider())?.saveReceipt).toMatchObject({ destination: 'downloads', fallbackReason: 'write_failed' });
+      expect(platform.notify).not.toHaveBeenCalled();
+    },
+  );
+
   it('does not start a second copy when the directory write may already have finished', async () => {
     reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
     reportStorage.writeUniqueMarkdown.mockRejectedValueOnce(new UnverifiedWriteError(new Error('disk full')));
