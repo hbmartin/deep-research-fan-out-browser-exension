@@ -22,8 +22,12 @@ vi.mock('../src/platform', () => ({
   createPlatform: () => ({
     ...platform,
     downloadText: async (path: string, text: string, beforeStart: (url: string) => Promise<void>) => {
-      await beforeStart(await platform.createBlob());
-      return platform.downloadText(path, text);
+      let url: string;
+      try { url = await platform.createBlob(); }
+      catch (error) { return { error }; }
+      await beforeStart(url);
+      try { return { id: await platform.downloadText(path, text) }; }
+      catch (error) { return { error }; }
     },
   }),
   handleOffscreenResponse: () => false,

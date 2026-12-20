@@ -40,7 +40,7 @@ describe('research database upgrades', () => {
     expect(await database.getJob('old-run:chatgpt')).toBeUndefined();
     expect(await database.getCapture('old-run:chatgpt')).toBeUndefined();
     expect(await database.getRedirect('https://old.test')).toBeUndefined();
-    expect(await database.getReportDirectoryConfig()).toEqual(config);
+    expect(await database.getReportDirectoryConfig()).toEqual({ ...config, selectionId: expect.any(String) });
 
     const raw = await openDB('deep-research-fan-out', 4);
     expect(Array.from(raw.objectStoreNames)).toEqual([
@@ -91,7 +91,7 @@ it('upgrades a populated v3 database without touching existing history or backfi
   expect(await getRun(run.id)).toEqual(run);
   expect(await getJob(job.id)).toEqual(job);
   expect(await current.get('captures', legacy.captureId)).toEqual(capture);
-  expect(await getReportDirectoryConfig()).toEqual(folder);
+  expect(await getReportDirectoryConfig()).toEqual({ ...folder, selectionId: expect.any(String) });
   expect(await current.count('saves')).toBe(0);
   await commitCaptureJob({ id: job.id, runId: run.id, provider: 'gemini', capture: { ...capture, rawMarkdown: 'New report' } });
   expect(await current.getAll('saves')).toMatchObject([{ provider: 'gemini', captureId: job.id }]);

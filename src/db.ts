@@ -932,11 +932,39 @@ export async function putRedirect(wrapper: string, canonical: string, resolvedAt
 }
 
 export async function getReportDirectoryConfig(): Promise<ReportDirectoryConfig | undefined> {
-  return (await db()).get('configuration', REPORT_DIRECTORY_KEY);
+  const config = await (await db()).get('configuration', REPORT_DIRECTORY_KEY);
+  if (!config || config.selectionId) return config;
+
+  // Options and the worker may read an old selection at the same time.
+  return editReportDirectoryConfig((current) => current.selectionId ? undefined : { ...current, selectionId: crypto.randomUUID() });
 }
 
 export async function putReportDirectoryConfig(config: ReportDirectoryConfig): Promise<void> {
   await (await db()).put('configuration', config, REPORT_DIRECTORY_KEY);
+}
+
+export async function updateReportDirectoryConfig(
+  selectionId: ReportDirectoryConfig['selectionId'],
+  update: (current: ReportDirectoryConfig) => ReportDirectoryConfig | undefined,
+): Promise<void> {
+  if (!selectionId) return;
+  await editReportDirectoryConfig((current) => current.selectionId === selectionId ? update(current) : undefined);
+}
+
+async function editReportDirectoryConfig(
+  update: (current: ReportDirectoryConfig) => ReportDirectoryConfig | undefined,
+): Promise<ReportDirectoryConfig | undefined> {
+  const tx = (await db()).transaction('configuration', 'readwrite');
+  try {
+    const current = await tx.store.get(REPORT_DIRECTORY_KEY);
+    const next = current && update(current);
+    if (next) await tx.store.put(next, REPORT_DIRECTORY_KEY);
+    await tx.done;
+    return next ?? current;
+  } catch (error) {
+    await tx.done.catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function deleteReportDirectoryConfig(): Promise<void> {

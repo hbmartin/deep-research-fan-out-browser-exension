@@ -46,6 +46,9 @@ export interface SaveJob {
   destination?: ArtifactSaveDestination;
   requestedRelativePath?: string;
   actualRelativePath?: string;
+  folderWrite?: { selectionId: string; phase: 'before-close' | 'closing' };
+  /** A queued handoff to Downloads or a legacy job's final folder attempt. */
+  route?: 'downloads-only' | 'folder-only';
   // On a queued job, this records a failed folder write. Downloads is next.
   // It is cleared if Downloads fails too, so the next attempt starts with the folder.
   fallbackReason?: ArtifactSaveFallbackReason;
@@ -74,6 +77,8 @@ export interface ReportDirectoryConfig {
   handle: FileSystemDirectoryHandle;
   displayName: string;
   configuredAt: number;
+  /** Present after a folder is selected or its older configuration is read. */
+  selectionId?: string;
   needsReconnect: boolean;
   /** A granted directory can still reject writes for reasons reconnecting cannot fix. */
   lastWriteFailureAt?: number;

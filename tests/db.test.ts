@@ -2,7 +2,7 @@
 import 'fake-indexeddb/auto';
 import { openDB } from 'idb';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { CAPTURE_STORAGE_FAILURE_DETAIL, captureId, captureJobIsEligible, commitCaptureJob, deleteJob, deleteReportDirectoryConfig, getCapture, getJob, getRedirect, getReportDirectoryConfig, getRun, inspectCaptureRecovery, listPausedCaptureJobIds, listRuns, nextCaptureJob, normalizeCaptureRecovery, pruneExpiredRedirects, putCapture, putJob, putRedirect, putReportDirectoryConfig, putRun, REDIRECT_RETENTION_MS } from '../src/db';
+import { CAPTURE_STORAGE_FAILURE_DETAIL, captureId, captureJobIsEligible, commitCaptureJob, deleteJob, deleteReportDirectoryConfig, getCapture, getJob, getRedirect, getReportDirectoryConfig, getRun, inspectCaptureRecovery, listPausedCaptureJobIds, listRuns, nextCaptureJob, normalizeCaptureRecovery, pruneExpiredRedirects, putCapture, putJob, putRedirect, putReportDirectoryConfig, putRun, REDIRECT_RETENTION_MS, updateReportDirectoryConfig } from '../src/db';
 import type { Capture, CaptureJob, Run } from '../src/types';
 
 const capture: Capture = {
@@ -341,14 +341,24 @@ describe('run history', () => {
     expect(await getRun(obsolete.id)).toBeUndefined();
   });
 
-  it('keeps the chosen directory configuration in the local database', async () => {
+  it('assigns an older directory a single identity and keeps status updates bound to that selection', async () => {
     const config = {
       handle: { name: 'Reports', kind: 'directory' } as FileSystemDirectoryHandle,
       displayName: 'Reports', configuredAt: 456, needsReconnect: false,
     };
     await putReportDirectoryConfig(config);
-    expect(await getReportDirectoryConfig()).toEqual(config);
+    const [first, second] = await Promise.all([getReportDirectoryConfig(), getReportDirectoryConfig()]);
+    expect(first).toEqual({ ...config, selectionId: expect.any(String) });
+    expect(second).toEqual(first);
+    const selectionId = first!.selectionId;
+    await updateReportDirectoryConfig(selectionId, (current) => ({ ...current, needsReconnect: true }));
+    expect(await getReportDirectoryConfig()).toMatchObject({ selectionId, needsReconnect: true });
+
+    await putReportDirectoryConfig({ ...config, selectionId: 'replacement' });
+    await updateReportDirectoryConfig(selectionId, (current) => ({ ...current, needsReconnect: true }));
+    expect(await getReportDirectoryConfig()).toMatchObject({ selectionId: 'replacement', needsReconnect: false });
     await deleteReportDirectoryConfig();
+    await updateReportDirectoryConfig('replacement', (current) => ({ ...current, needsReconnect: true }));
     expect(await getReportDirectoryConfig()).toBeUndefined();
   });
 });

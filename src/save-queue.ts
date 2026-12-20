@@ -41,11 +41,11 @@ function projection(job: SaveJob, state: FileDelivery['state']): FileDelivery {
   return { attemptId: job.id, state, destination: job.destination, path: job.actualRelativePath ?? job.requestedRelativePath };
 }
 
-/** A report always has content, so an empty file proves that an interrupted folder write never saved it. */
 async function folderWriteIsEmpty(job: SaveJob): Promise<boolean> {
-  if (job.destination !== 'directory' || !job.actualRelativePath) return false;
+  if (job.destination !== 'directory' || job.folderWrite?.phase !== 'before-close' || !job.actualRelativePath) return false;
   const config = await getReportDirectoryConfig().catch(() => undefined);
-  return config !== undefined && isReportFileEmpty(config.handle, job.actualRelativePath);
+  return !!config?.selectionId && config.selectionId === job.folderWrite.selectionId
+    && isReportFileEmpty(config.handle, job.actualRelativePath);
 }
 
 export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
@@ -106,11 +106,23 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
     void publish().catch((error) => trace('panel.failure', context(job), error));
   }
 
+  // Chromium can finish closing a stream after the worker disconnects.
+  async function beginFolderClose(job: SaveJob, selectionId: string): Promise<void> {
+    const folderWrite = { selectionId, phase: 'closing' } as const;
+    await lock(job.runId, async () => {
+      const item = (await getRun(job.runId))?.providerRuns[job.provider];
+      if (!owns(item, job) || item.delivery?.state !== 'saving') throw new Superseded();
+      await (await db()).put('saves', { ...job, folderWrite });
+    });
+    job.folderWrite = folderWrite;
+  }
+
   // Nothing was written, so a restart must not go looking for a file.
   async function requeue(job: SaveJob): Promise<void> {
     job.destination = undefined;
     job.requestedRelativePath = undefined;
     job.actualRelativePath = undefined;
+    job.folderWrite = undefined;
     job.downloadId = undefined;
     job.downloadUrl = undefined;
     job.lookupAttempts = undefined;
@@ -135,7 +147,7 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
   async function retry(job: SaveJob): Promise<void> {
     job.attempts = (job.attempts ?? 0) + 1;
     job.attemptedAt = Date.now();
-    if (job.attempts >= MAX_SAVE_ATTEMPTS) {
+    if (job.route === 'folder-only' || job.attempts >= MAX_SAVE_ATTEMPTS) {
       await finish(job, 'failed');
       return;
     }
@@ -246,34 +258,39 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
       return;
     }
     const filename = capture ? `${job.provider}.md` : `FAILED-${job.provider}.md`;
-    let folderFailure = job.fallbackReason;
-    const config = folderFailure === undefined ? await getReportDirectoryConfig().catch((error) => {
+    const folderOnly = job.route === 'folder-only';
+    // A legacy queued fallback can also be a retry after both destinations failed.
+    const legacyFallback = job.route === undefined && job.fallbackReason !== undefined;
+    const config = job.fallbackReason === undefined ? await getReportDirectoryConfig().catch((error) => {
       job.fallbackReason = 'directory_unavailable';
       trace('save.fallback', context(job), error);
       return undefined;
     }) : undefined;
-    let startError = false;
-    const authorize = async () => {
-      try { await begin(job); }
-      catch (error) { startError = true; throw error; }
+    let authorizationFailed = false;
+    const authorize = async (operation: () => Promise<void>) => {
+      try { await operation(); }
+      catch (error) { authorizationFailed = true; throw error; }
     };
-    if (config) {
+    const selectionId = config?.selectionId;
+    if (config && selectionId) {
       const markProblem = () => {
         const update = job.fallbackReason === 'write_failed'
           ? markReportDirectoryWriteFailure(config) : markReportDirectoryNeedsReconnect(config, true);
         void update.catch((error) => trace('save.check_failed', context(job), error));
       };
-      if (await queryDirectoryPermission(config.handle) === 'granted') {
+      const permissionGranted = await queryDirectoryPermission(config.handle) === 'granted';
+      if (permissionGranted) {
         let paths: Awaited<ReturnType<typeof writeUniqueMarkdown>> | undefined;
         try {
           paths = await writeUniqueMarkdown(config.handle, run.reportFolder, filename, artifact, async (path) => {
             job.destination = 'directory';
+            job.folderWrite = { selectionId, phase: 'before-close' };
             job.actualRelativePath = path;
             job.requestedRelativePath = `${run.reportFolder}/${filename}`;
-            await authorize();
-          });
+            await authorize(() => begin(job));
+          }, () => authorize(() => beginFolderClose(job, selectionId)));
         } catch (error) {
-          if (startError) throw error;
+          if (authorizationFailed) throw error;
           const unverified = error instanceof UnverifiedWriteError;
           const reason = unverified ? error.cause : error;
           trace('save.folder_failed', context(job), reason);
@@ -283,7 +300,6 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
             await finish(job, 'uncertain');
             return;
           }
-          folderFailure = job.fallbackReason;
         }
         if (paths) {
           Object.assign(job, paths);
@@ -293,26 +309,42 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
           return;
         }
       } else job.fallbackReason = 'permission_required';
-      trace('save.fallback', { ...context(job), reason: job.fallbackReason });
       markProblem();
-      if (folderFailure !== undefined) await requeue(job);
+      if (!folderOnly) {
+        trace('save.fallback', { ...context(job), reason: job.fallbackReason });
+        if (permissionGranted) {
+          job.route = 'downloads-only';
+          await requeue(job);
+        }
+      }
+    }
+    if (folderOnly) {
+      await finish(job, 'failed');
+      return;
     }
     job.destination = 'downloads';
     job.requestedRelativePath = `${run.downloadFolder}/${filename}`;
-    try {
-      job.downloadId = await createPlatform().downloadText(job.requestedRelativePath, artifact, async (url) => {
-        job.downloadUrl = url;
-        job.lookupAttempts = 0;
-        await authorize();
-      });
-    } catch (error) {
-      if (startError) throw error;
-      trace('save.download_failed', context(job), error);
-      // Neither destination worked, so the next attempt starts with the folder again.
+    const started = await createPlatform().downloadText(job.requestedRelativePath, artifact, async (url) => {
+      job.downloadUrl = url;
+      job.lookupAttempts = 0;
+      await begin(job);
+    });
+    if ('error' in started) {
+      trace('save.download_failed', context(job), started.error);
       job.fallbackReason = undefined;
+      if (legacyFallback && (job.attempts ?? 0) + 1 >= MAX_SAVE_ATTEMPTS) {
+        job.route = 'folder-only';
+        job.attemptedAt = undefined;
+        await requeue(job);
+        recheck.add(job.id);
+        return;
+      }
+      // The next ordinary attempt starts with the folder again.
+      job.route = undefined;
       await retry(job);
       return;
     }
+    job.downloadId = started.id;
     // The blob URL is already durable if the ID write or this worker fails.
     await (await db()).put('saves', job).catch((error) => trace('save.receipt_failed', context(job), error));
     await verify(job);
@@ -336,8 +368,12 @@ export function createSaveQueue(lock: Lock, publish: () => Promise<void>) {
       if (queued) {
         await requeue(queued);
         await publish();
+      } else if (job.route === 'folder-only' && job.destination === 'directory' && job.folderWrite?.phase === 'before-close') {
+        await finish(job, 'failed');
+        return;
       } else if (await folderWriteIsEmpty(job)) {
         job.fallbackReason = 'write_failed';
+        job.route = 'downloads-only';
         trace('save.fallback', { ...context(job), reason: job.fallbackReason });
         await requeue(job);
         await publish();
