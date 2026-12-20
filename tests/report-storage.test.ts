@@ -19,6 +19,7 @@ class MemoryDirectory {
   readonly directories = new Map<string, MemoryDirectory>();
   readonly files = new Map<string, string>();
   closeCount = 0;
+  abortCount = 0;
   fail?: 'open' | 'write' | 'close' | 'close_after_replace';
 
   async getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<FileSystemDirectoryHandle> {
@@ -53,7 +54,7 @@ class MemoryDirectory {
             if (directory.fail === 'close_after_replace') throw new Error('disk full');
             directory.closeCount += 1;
           },
-          async abort() { return undefined; },
+          async abort() { directory.abortCount += 1; },
         } as FileSystemWritableFileStream;
       },
     } as FileSystemFileHandle;
@@ -230,6 +231,23 @@ it('does not create a file if recording the destination fails', async () => {
   })).rejects.toThrow('Could not persist');
   const folder = await root.getDirectoryHandle('run') as unknown as MemoryDirectory;
   expect(folder.files.size).toBe(0);
+});
+
+it('aborts staged contents if recording the close fails', async () => {
+  const root = new MemoryDirectory() as unknown as FileSystemDirectoryHandle;
+  const folder = await createNestedDirectory(root, 'run') as unknown as MemoryDirectory;
+  const authorizeClose = vi.fn(async () => {
+    expect(folder.files.get('report.md')).toBe('');
+    expect(folder.closeCount).toBe(0);
+    throw new Error('Could not record close');
+  });
+
+  await expect(writeUniqueMarkdown(root, 'run', 'report.md', '# report', undefined, authorizeClose))
+    .rejects.toThrow('Could not record close');
+  expect(authorizeClose).toHaveBeenCalledTimes(1);
+  expect(folder.abortCount).toBe(1);
+  expect(folder.closeCount).toBe(0);
+  expect(folder.files.get('report.md')).toBe('');
 });
 
 it('preserves a file created while the queue records its destination', async () => {

@@ -3,28 +3,30 @@ import 'fake-indexeddb/auto';
 import { openDB } from 'idb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ADAPTERS } from '../src/adapters';
-import { commitCaptureJob, queueFailure, acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, deleteJob, getCapture, getJob, getRun, MAX_CAPTURE_ATTEMPTS, nextCaptureJob, ORPHAN_JOB_RETENTION_MS, putCapture, putJob, putRun } from '../src/db';
-import type { Capture, CaptureJob, ProviderId, ProviderRun, Run } from '../src/types';
+import { commitCaptureJob, queueFailure, acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, db, deleteJob, getCapture, getJob, getRun, MAX_CAPTURE_ATTEMPTS, newSave, nextCaptureJob, ORPHAN_JOB_RETENTION_MS, putCapture, putJob, putRun } from '../src/db';
+import type { BrowserPlatform } from '../src/platform';
+import type { Capture, CaptureJob, ProviderId, ProviderRun, ReportDirectoryConfig, Run, SaveJob } from '../src/types';
 
 const platform = vi.hoisted(() => ({
   configurePanelAction: vi.fn(async () => undefined),
   openPanel: vi.fn(async () => undefined),
   readClipboard: vi.fn(async () => ''),
   writeClipboard: vi.fn(async (_text: string) => undefined),
-  downloadState: vi.fn(async () => 'saved' as const),
-  downloadText: vi.fn<(...args: unknown[]) => Promise<number>>(),
+  downloadState: vi.fn<BrowserPlatform['downloadState']>(),
+  downloadText: vi.fn<(...args: unknown[]) => ReturnType<BrowserPlatform['downloadText']>>(),
   notify: vi.fn(async () => undefined),
   setBadge: vi.fn(async () => undefined),
   sendTabEvent: vi.fn<(_tabId: number, _event: unknown) => Promise<unknown>>(async () => undefined),
 }));
 const tabsGet = vi.hoisted(() => vi.fn<(_tabId: number) => Promise<Browser.tabs.Tab>>());
 const reportStorage = vi.hoisted(() => ({
-  config: undefined as { handle: FileSystemDirectoryHandle; displayName: string; configuredAt: number; needsReconnect: boolean } | undefined,
+  config: undefined as ReportDirectoryConfig | undefined,
   permission: 'granted' as PermissionState,
   writeUniqueMarkdown: vi.fn(async (_handle: FileSystemDirectoryHandle, folder: string, filename: string, _artifact: string) => ({
     requestedRelativePath: `${folder}/${filename}`,
     actualRelativePath: `${folder}/${filename}`,
   })),
+  closeMarkdown: vi.fn<() => Promise<void>>(),
   isReportFileEmpty: vi.fn(async (_root: FileSystemDirectoryHandle, _path: string) => false),
   markNeedsReconnect: vi.fn(async () => undefined),
   markWriteFailure: vi.fn(async () => undefined),
@@ -37,7 +39,6 @@ vi.mock('../src/platform', () => ({
       await beforeStart('blob:test/' + crypto.randomUUID());
       return platform.downloadText(path, text);
     },
-    downloadState: async () => 'saved',
   }),
   handleOffscreenResponse: () => false,
   sendTabEvent: platform.sendTabEvent,
@@ -52,9 +53,12 @@ vi.mock('../src/report-storage', async (importOriginal) => ({
   markReportDirectoryWriteFailure: reportStorage.markWriteFailure,
   queryDirectoryPermission: async () => reportStorage.permission,
   writeUniqueMarkdown: async (handle: FileSystemDirectoryHandle, folder: string, filename: string, artifact: string,
-    beforeCreate: (path: string) => Promise<void>) => {
+    beforeCreate: (path: string) => Promise<void>, beforeClose: () => Promise<void>) => {
     if (reportStorage.permission === 'granted') await beforeCreate(folder + '/' + filename);
-    return reportStorage.writeUniqueMarkdown(handle, folder, filename, artifact);
+    const paths = await reportStorage.writeUniqueMarkdown(handle, folder, filename, artifact);
+    await beforeClose();
+    await reportStorage.closeMarkdown();
+    return paths;
   },
 }));
 
@@ -66,6 +70,10 @@ async function saveAgain(runId: string, provider: ProviderId) {
   await coordinatorTestHooks.saves.idle();
 }
 
+function folderConfig(selectionId = 'reports'): ReportDirectoryConfig {
+  return { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, selectionId, needsReconnect: false };
+}
+
 function provider(id: ProviderId, tabId: number, status: ProviderRun['status']): ProviderRun {
   return { provider: id, tabId, status, submittedQuery: 'query', appendString: '', attempts: 0, degraded: false, adapterVersion: 'test' };
 }
@@ -74,6 +82,24 @@ function run(providerRuns: Run['providerRuns'], status: Run['status'] = 'active'
   const id = crypto.randomUUID();
   const reportFolder = `query-${id.replaceAll('-', '').slice(0, 8)}`;
   return { recordVersion: 2, id, browserSessionId: 'current-session', query: 'query', createdAt: Date.now(), windowId: 1, providerRuns, status, slug: 'query', reportFolder, downloadFolder: `deep-research/${reportFolder}` };
+}
+
+async function storedSave(overrides: Partial<SaveJob>) {
+  const item = provider('grok', 659, 'failed');
+  const stored = run({ grok: item });
+  const job = { ...newSave(stored, item), ...overrides };
+  if (job.destination) {
+    job.actualRelativePath = `${stored.reportFolder}/FAILED-grok.md`;
+    item.delivery = { attemptId: job.id, state: 'saving', destination: job.destination, path: job.actualRelativePath };
+  }
+  await putRun(stored, [job]);
+  return { job, currentProvider: async () => (await getRun(stored.id))?.providerRuns.grok };
+}
+
+async function restartSaves() {
+  coordinatorTestHooks.resetBrowserSession();
+  await coordinatorTestHooks.saves.resume();
+  await coordinatorTestHooks.saves.idle();
 }
 
 async function putLegacyJob(job: CaptureJob): Promise<void> {
@@ -108,7 +134,8 @@ function geminiCitationJob(stored: Run, tabId: number, createdAt = Date.now()): 
 
 beforeEach(() => {
   let downloadId = 100;
-  platform.downloadText.mockReset().mockImplementation(async () => downloadId++);
+  platform.downloadText.mockReset().mockImplementation(async () => ({ id: downloadId++ }));
+  platform.downloadState.mockReset().mockResolvedValue('saved');
   platform.readClipboard.mockReset().mockResolvedValue('');
   platform.writeClipboard.mockReset().mockResolvedValue(undefined);
   platform.notify.mockReset().mockResolvedValue(undefined);
@@ -122,6 +149,7 @@ beforeEach(() => {
     actualRelativePath: `${folder}/${filename}`,
   }));
   reportStorage.isReportFileEmpty.mockReset().mockResolvedValue(false);
+  reportStorage.closeMarkdown.mockReset().mockResolvedValue(undefined);
   reportStorage.markNeedsReconnect.mockReset().mockResolvedValue(undefined);
   reportStorage.markWriteFailure.mockReset().mockResolvedValue(undefined);
   vi.stubGlobal('browser', {
@@ -298,7 +326,7 @@ describe('coordinator run guards', () => {
   });
 
   it('writes to a persistently granted directory without invoking Downloads', async () => {
-    reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+    reportStorage.config = folderConfig();
     const stored = run({ claude: provider('claude', 62, 'failed') });
     await putRun(stored);
 
@@ -314,17 +342,13 @@ describe('coordinator run guards', () => {
   });
 
   it('does not fall back or request reconnect when receipt persistence fails after a directory write', async () => {
-    reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+    reportStorage.config = folderConfig();
     const stored = run({ chatgpt: provider('chatgpt', 621, 'failed') });
     await putRun(stored);
-    reportStorage.writeUniqueMarkdown.mockImplementationOnce(async (_handle, folder, filename) => {
+    reportStorage.closeMarkdown.mockImplementationOnce(async () => {
       const raw = await openDB('deep-research-fan-out', 4);
       await raw.delete('runs', stored.id);
       raw.close();
-      return {
-        requestedRelativePath: `${folder}/${filename}`,
-        actualRelativePath: `${folder}/${filename}`,
-      };
     });
 
     await saveAgain(stored.id, 'chatgpt');
@@ -337,7 +361,7 @@ describe('coordinator run guards', () => {
   });
 
   it('falls back immediately when directory permission is no longer granted', async () => {
-    reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+    reportStorage.config = folderConfig();
     reportStorage.permission = 'prompt';
     const stored = run({ gemini: provider('gemini', 63, 'failed') });
     await putRun(stored);
@@ -354,7 +378,7 @@ describe('coordinator run guards', () => {
   });
 
   it('saves to Downloads when the connected folder rejects the write before anything is saved', async () => {
-    reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+    reportStorage.config = folderConfig();
     reportStorage.writeUniqueMarkdown.mockRejectedValue(new Error('disk full'));
     const stored = run({ grok: provider('grok', 643, 'failed') });
     await putRun(stored);
@@ -362,7 +386,7 @@ describe('coordinator run guards', () => {
     let recorded: unknown;
     platform.downloadText.mockImplementationOnce(async () => {
       recorded = (await database.getAll('saves')).find((job) => job.runId === stored.id);
-      return 12;
+      return { id: 12 };
     });
 
     await saveAgain(stored.id, 'grok');
@@ -383,7 +407,7 @@ describe('coordinator run guards', () => {
 
   it.each(['requeue', 'download authorization'] as const)(
     'continues to Downloads when IndexedDB temporarily rejects %s after a known folder failure', async (stage) => {
-      reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+      reportStorage.config = folderConfig();
       reportStorage.writeUniqueMarkdown.mockRejectedValueOnce(new Error('disk full'));
       const stored = run({ grok: provider('grok', 654, 'failed') });
       await putRun(stored);
@@ -415,9 +439,9 @@ describe('coordinator run guards', () => {
   );
 
   it('tries the connected folder again after both destinations fail once', async () => {
-    reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+    reportStorage.config = folderConfig();
     reportStorage.writeUniqueMarkdown.mockRejectedValueOnce(new Error('drive disconnected'));
-    platform.downloadText.mockRejectedValueOnce(new Error('downloads unavailable'));
+    platform.downloadText.mockResolvedValueOnce({ error: new Error('downloads unavailable') });
     const stored = run({ grok: provider('grok', 655, 'failed') });
     await putRun(stored);
     const currentProvider = async () => (await getRun(stored.id))?.providerRuns.grok;
@@ -442,7 +466,7 @@ describe('coordinator run guards', () => {
 
   describe('when the queue update after a failed folder write is rejected', () => {
     async function failFolderWrite(tabId: number, rejections: number) {
-      reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+      reportStorage.config = folderConfig();
       reportStorage.writeUniqueMarkdown.mockRejectedValueOnce(new Error('disk full'));
       const stored = run({ grok: provider('grok', tabId, 'failed') });
       await putRun(stored);
@@ -460,12 +484,6 @@ describe('coordinator run guards', () => {
       return { stored, currentProvider: async () => (await getRun(stored.id))?.providerRuns.grok };
     }
 
-    async function restartWorker() {
-      coordinatorTestHooks.resetBrowserSession();
-      await coordinatorTestHooks.saves.resume();
-      await coordinatorTestHooks.saves.idle();
-    }
-
     it('repeats the update at once and finishes in Downloads without a sweep', async () => {
       const { currentProvider } = await failFolderWrite(656, 1);
       expect((await currentProvider())?.saveReceipt).toMatchObject({ destination: 'downloads', fallbackReason: 'write_failed' });
@@ -479,7 +497,7 @@ describe('coordinator run guards', () => {
       expect(platform.downloadText).not.toHaveBeenCalled();
       reportStorage.isReportFileEmpty.mockResolvedValue(true);
 
-      await restartWorker();
+      await restartSaves();
       expect(reportStorage.isReportFileEmpty).toHaveBeenCalledExactlyOnceWith(
         reportStorage.config!.handle, `${stored.reportFolder}/FAILED-grok.md`,
       );
@@ -493,19 +511,164 @@ describe('coordinator run guards', () => {
 
     it('asks for a check after a restart if the file might hold the report', async () => {
       const { stored, currentProvider } = await failFolderWrite(658, Infinity);
-      await restartWorker();
+      await restartSaves();
       expect((await currentProvider())?.delivery).toMatchObject({
         state: 'uncertain', destination: 'directory', path: `${stored.reportFolder}/FAILED-grok.md`,
       });
       expect(platform.downloadText).not.toHaveBeenCalled();
       expect(platform.notify).toHaveBeenCalledTimes(1);
     });
+
+    it('keeps the save uncertain if the user selects a different folder', async () => {
+      const { currentProvider } = await failFolderWrite(658, Infinity);
+      reportStorage.config = folderConfig('replacement');
+      reportStorage.isReportFileEmpty.mockResolvedValue(true);
+
+      await restartSaves();
+
+      expect((await currentProvider())?.delivery).toMatchObject({ state: 'uncertain', destination: 'directory' });
+      expect(reportStorage.isReportFileEmpty).not.toHaveBeenCalled();
+      expect(platform.downloadText).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([
+    { state: 'close may be pending', folderWrite: { selectionId: 'reports', phase: 'closing' } as const },
+    { state: 'write stage is unknown', folderWrite: undefined },
+  ])('leaves an interrupted write uncertain when $state', async ({ folderWrite }) => {
+    reportStorage.config = folderConfig();
+    reportStorage.isReportFileEmpty.mockResolvedValue(true);
+    const { currentProvider } = await storedSave({ destination: 'directory', folderWrite });
+
+    await restartSaves();
+
+    expect((await currentProvider())?.delivery).toMatchObject({ state: 'uncertain', destination: 'directory' });
+    expect(reportStorage.isReportFileEmpty).not.toHaveBeenCalled();
+    expect(platform.downloadText).not.toHaveBeenCalled();
+  });
+
+  it('does not close a staged file if the close marker cannot be saved', async () => {
+    reportStorage.config = folderConfig();
+    const stored = run({ grok: provider('grok', 659, 'failed') });
+    await putRun(stored);
+    const original = IDBObjectStore.prototype.put;
+    const fault = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+      if (this.name === 'saves' && value.runId === stored.id && value.folderWrite?.phase === 'closing') {
+        throw new DOMException('temporary quota failure', 'QuotaExceededError');
+      }
+      return original.call(this, value, key);
+    });
+    try { await saveAgain(stored.id, 'grok'); }
+    finally { fault.mockRestore(); }
+
+    expect(reportStorage.closeMarkdown).not.toHaveBeenCalled();
+    expect(reportStorage.markWriteFailure).not.toHaveBeenCalled();
+    expect(platform.downloadText).not.toHaveBeenCalled();
+    const id = (await getRun(stored.id))?.providerRuns.grok?.delivery?.attemptId;
+    expect(await (await db()).get('saves', id!)).toMatchObject({ folderWrite: { selectionId: 'reports', phase: 'before-close' } });
+
+    reportStorage.isReportFileEmpty.mockResolvedValue(true);
+    await restartSaves();
+    expect((await getRun(stored.id))?.providerRuns.grok?.saveReceipt).toMatchObject({ destination: 'downloads' });
+    expect(platform.downloadText).toHaveBeenCalledTimes(1);
+  });
+
+  describe('the final attempt of a queued Downloads fallback', () => {
+    const legacy = { attempts: 2, fallbackReason: 'write_failed' } as const;
+
+    it('records one folder-only attempt when Downloads cannot start for a legacy job', async () => {
+      reportStorage.config = folderConfig();
+      platform.downloadText.mockResolvedValueOnce({ error: new Error('Downloads unavailable') });
+      const { job, currentProvider } = await storedSave(legacy);
+      reportStorage.closeMarkdown.mockImplementationOnce(async () => {
+        const active = await (await db()).get('saves', job.id);
+        expect(active).toMatchObject({ destination: 'directory', route: 'folder-only', folderWrite: { phase: 'closing' } });
+        expect(active?.downloadUrl).toBeUndefined();
+      });
+
+      await restartSaves();
+
+      expect(platform.downloadText).toHaveBeenCalledTimes(1);
+      expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(1);
+      expect((await currentProvider())?.saveReceipt).toMatchObject({ destination: 'directory' });
+    });
+
+    it('does not add a folder attempt for a new handoff', async () => {
+      reportStorage.config = folderConfig();
+      platform.downloadText.mockResolvedValueOnce({ error: new Error('Downloads unavailable') });
+      const { currentProvider } = await storedSave({ ...legacy, route: 'downloads-only' });
+
+      await restartSaves();
+
+      expect((await currentProvider())?.delivery).toMatchObject({ state: 'failed', destination: 'downloads' });
+      expect(reportStorage.writeUniqueMarkdown).not.toHaveBeenCalled();
+    });
+
+    it('verifies an accepted download even if the history item is missing', async () => {
+      reportStorage.config = folderConfig();
+      platform.downloadState.mockResolvedValue('missing');
+      const { job, currentProvider } = await storedSave(legacy);
+
+      await restartSaves();
+
+      expect((await currentProvider())?.delivery).toMatchObject({ state: 'saving', destination: 'downloads' });
+      expect(await (await db()).get('saves', job.id)).toMatchObject({ downloadId: 100, lookupAttempts: 1 });
+      expect(reportStorage.writeUniqueMarkdown).not.toHaveBeenCalled();
+      await (await db()).delete('saves', job.id);
+    });
+
+    it('does not start a folder write if the download could not be authorized', async () => {
+      reportStorage.config = folderConfig();
+      const { job, currentProvider } = await storedSave(legacy);
+      const original = IDBObjectStore.prototype.put;
+      const fault = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+        if (this.name === 'saves' && value.id === job.id && value.destination === 'downloads') {
+          throw new DOMException('temporary quota failure', 'QuotaExceededError');
+        }
+        return original.call(this, value, key);
+      });
+      try { await restartSaves(); }
+      finally { fault.mockRestore(); }
+
+      expect((await currentProvider())?.delivery?.state).toBe('queued');
+      expect(reportStorage.writeUniqueMarkdown).not.toHaveBeenCalled();
+      expect(platform.downloadText).not.toHaveBeenCalled();
+      await (await db()).delete('saves', job.id);
+    });
+
+    it.each([
+      { phase: 'queued', state: 'saved', writes: 1 },
+      { phase: 'before-close', state: 'failed', writes: 0 },
+      { phase: 'closing', state: 'uncertain', writes: 0 },
+    ] as const)('resumes a folder-only attempt from $phase without Downloads', async ({ phase, state, writes }) => {
+      reportStorage.config = folderConfig();
+      reportStorage.isReportFileEmpty.mockResolvedValue(true);
+      const { currentProvider } = await storedSave({ route: 'folder-only', ...(phase === 'queued' ? {} : {
+        destination: 'directory', folderWrite: { selectionId: 'reports', phase },
+      }) });
+
+      await restartSaves();
+      await restartSaves();
+
+      expect((await currentProvider())?.delivery?.state).toBe(state);
+      expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(writes);
+      expect(platform.downloadText).not.toHaveBeenCalled();
+    });
+
+    it('finishes a folder-only attempt if the directory is unavailable', async () => {
+      const { currentProvider } = await storedSave({ route: 'folder-only' });
+
+      await restartSaves();
+
+      expect((await currentProvider())?.delivery?.state).toBe('failed');
+      expect(platform.downloadText).not.toHaveBeenCalled();
+    });
   });
 
   it('does not start a second copy when the directory write may already have finished', async () => {
-    reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+    reportStorage.config = folderConfig();
     reportStorage.writeUniqueMarkdown.mockRejectedValueOnce(new UnverifiedWriteError(new Error('disk full')));
-    platform.downloadText.mockRejectedValueOnce(new Error('downloads unavailable'));
+    platform.downloadText.mockResolvedValueOnce({ error: new Error('downloads unavailable') });
     const stored = run({ grok: provider('grok', 64, 'failed') });
     await putRun(stored);
 
@@ -518,9 +681,9 @@ describe('coordinator run guards', () => {
   });
 
   it('counts available reports independently of file delivery in the research summary', async () => {
-    reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+    reportStorage.config = folderConfig();
     reportStorage.writeUniqueMarkdown.mockRejectedValue(new Error('disk full'));
-    platform.downloadText.mockRejectedValue(new Error('downloads unavailable'));
+    platform.downloadText.mockResolvedValue({ error: new Error('downloads unavailable') });
     const stored = run({ grok: provider('grok', 641, 'failed') });
     await putRun(stored);
 
@@ -540,7 +703,7 @@ describe('coordinator run guards', () => {
       destination: 'downloads', requestedRelativePath: `${stored.downloadFolder}/FAILED-chatgpt.md`, savedAt: 1,
       fallbackReason: 'permission_required', downloadId: 8,
     };
-    reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+    reportStorage.config = folderConfig();
     await putRun(stored);
 
     await coordinatorTestHooks.maybeFinalize(stored.id);
@@ -585,8 +748,8 @@ describe('coordinator run guards', () => {
     expect(secondRevision).not.toBe(firstRevision);
   });
 
-  it('preserves a stale in-flight file and commits a second file for the latest capture revision', async () => {
-    reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+  it('leaves a superseded staged write uncommitted and saves the latest capture revision', async () => {
+    reportStorage.config = folderConfig();
     const chatgpt = provider('chatgpt', 651, 'complete');
     const stored = run({ chatgpt });
     const id = `${stored.id}:chatgpt`;
@@ -627,6 +790,7 @@ describe('coordinator run guards', () => {
     expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(2);
     expect(reportStorage.writeUniqueMarkdown.mock.calls[0]?.[3]).toContain('First report');
     expect(reportStorage.writeUniqueMarkdown.mock.calls[1]?.[3]).toContain('Revised report');
+    expect(reportStorage.closeMarkdown).toHaveBeenCalledTimes(1);
     expect((await getRun(stored.id))?.providerRuns.chatgpt?.saveReceipt).toMatchObject({
       artifactRevision: revisedCapture.revision,
       actualRelativePath: `${stored.reportFolder}/chatgpt (1).md`,
@@ -878,7 +1042,7 @@ describe('coordinator run guards', () => {
     const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
     platform.downloadText.mockImplementation(async (path) => {
       if (String(path).includes(later.reportFolder)) await downloadGate;
-      return 100;
+      return { id: 100 };
     });
     try {
       const worker = coordinatorTestHooks.processCaptureQueue();
@@ -952,7 +1116,7 @@ describe('coordinator run guards', () => {
     const saveGate = new Promise<void>((resolve) => { releaseSaves = resolve; });
     platform.downloadText.mockImplementation(async (path) => {
       if (!String(path).includes(storedRuns[2]!.reportFolder)) await saveGate;
-      return 200;
+      return { id: 200 };
     });
     try {
       for (const stored of storedRuns) await putRun(stored);
@@ -988,7 +1152,7 @@ describe('coordinator run guards', () => {
     const saveGate = new Promise<void>((resolve) => { releaseSave = resolve; });
     platform.downloadText.mockImplementation(async (path) => {
       if (String(path).includes(blocked.reportFolder)) await saveGate;
-      return 200;
+      return { id: 200 };
     });
     tabsGet.mockRejectedValue(new Error('No tab with that ID.'));
     try {
@@ -3323,7 +3487,7 @@ describe('coordinator run guards', () => {
     const stored = run({ chatgpt: provider('chatgpt', 925, 'researching') });
     const id = `${stored.id}:chatgpt`;
     stored.browserSessionId = 'prior-session';
-    reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+    reportStorage.config = folderConfig();
     await putRun(stored);
     await putCapture(id, {
       rawMarkdown: 'Recovered report', normalizedMarkdown: 'Recovered report', citations: [],

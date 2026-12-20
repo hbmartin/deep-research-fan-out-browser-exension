@@ -61,6 +61,44 @@ describe('download evidence', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.resetModules();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('returns a start failure if blob preparation fails or the browser rejects the download', async () => {
+    const error = new Error('Downloads unavailable');
+    const download = vi.fn().mockRejectedValue(error);
+    const authorize = vi.fn(async () => undefined);
+    vi.stubGlobal('browser', { downloads: { download } });
+    vi.spyOn(URL, 'createObjectURL').mockImplementationOnce(() => { throw error; });
+    const { createPlatform } = await import('../src/platform');
+    const platform = createPlatform();
+
+    await expect(platform.downloadText('report.md', '# report', authorize)).resolves.toEqual({ error });
+    expect(authorize).not.toHaveBeenCalled();
+    expect(download).not.toHaveBeenCalled();
+
+    await expect(platform.downloadText('report.md', '# report', authorize)).resolves.toEqual({ error });
+    expect(authorize).toHaveBeenCalledTimes(1);
+    expect(download).toHaveBeenCalledTimes(1);
+  });
+
+  it('propagates authorization failure and preserves the ID if listener setup fails after a start', async () => {
+    vi.useFakeTimers();
+    const download = vi.fn().mockResolvedValue(42);
+    const addListener = vi.fn(() => { throw new Error('Listener unavailable'); });
+    const removeListener = vi.fn();
+    vi.stubGlobal('browser', { downloads: { download, onChanged: { addListener, removeListener } } });
+    const { createPlatform } = await import('../src/platform');
+    const platform = createPlatform();
+    const error = new Error('Could not authorize');
+
+    await expect(platform.downloadText('report.md', '# report', async () => { throw error; })).rejects.toBe(error);
+    expect(download).not.toHaveBeenCalled();
+    await expect(platform.downloadText('report.md', '# report', async () => undefined)).resolves.toEqual({ id: 42 });
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(addListener).toHaveBeenCalledTimes(1);
+    await vi.runAllTimersAsync();
   });
 
   it.each([

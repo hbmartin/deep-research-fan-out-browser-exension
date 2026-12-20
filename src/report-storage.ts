@@ -2,6 +2,7 @@ import {
   deleteReportDirectoryConfig,
   getReportDirectoryConfig,
   putReportDirectoryConfig,
+  updateReportDirectoryConfig,
 } from './db';
 import type { ArtifactSaveFallbackReason, ReportDirectoryConfig } from './types';
 
@@ -23,6 +24,7 @@ export async function chooseReportDirectory(target: Window = window): Promise<Re
     handle,
     displayName: handle.name,
     configuredAt: Date.now(),
+    selectionId: crypto.randomUUID(),
     needsReconnect: await queryDirectoryPermission(handle) !== 'granted',
   };
   await putReportDirectoryConfig(config);
@@ -33,11 +35,11 @@ export async function reconnectReportDirectory(config: ReportDirectoryConfig): P
   const permission = typeof config.handle.requestPermission === 'function'
     ? await config.handle.requestPermission(WRITE_PERMISSION)
     : await queryDirectoryPermission(config.handle);
-  await putReportDirectoryConfig({
-    ...config,
+  await updateReportDirectoryConfig(config.selectionId, (current) => ({
+    ...current,
     needsReconnect: permission !== 'granted',
     ...(permission === 'granted' ? { lastWriteFailureAt: undefined } : {}),
-  });
+  }));
   return permission;
 }
 
@@ -46,13 +48,9 @@ export async function disconnectReportDirectory(): Promise<void> {
 }
 
 export async function markReportDirectoryNeedsReconnect(config: ReportDirectoryConfig, needsReconnect: boolean): Promise<void> {
-  const current = await getReportDirectoryConfig();
-  if (!current || current.configuredAt !== config.configuredAt || current.displayName !== config.displayName) return;
-  if (current.needsReconnect === needsReconnect && (needsReconnect || current.lastWriteFailureAt === undefined)) return;
-  await putReportDirectoryConfig({
-    ...current,
-    needsReconnect,
-    ...(!needsReconnect ? { lastWriteFailureAt: undefined } : {}),
+  await updateReportDirectoryConfig(config.selectionId, (current) => {
+    if (current.needsReconnect === needsReconnect && (needsReconnect || current.lastWriteFailureAt === undefined)) return;
+    return { ...current, needsReconnect, ...(!needsReconnect ? { lastWriteFailureAt: undefined } : {}) };
   });
 }
 
@@ -60,9 +58,9 @@ export async function markReportDirectoryWriteFailure(
   config: ReportDirectoryConfig,
   failedAt = Date.now(),
 ): Promise<void> {
-  const current = await getReportDirectoryConfig();
-  if (!current || current.configuredAt !== config.configuredAt || current.displayName !== config.displayName) return;
-  await putReportDirectoryConfig({ ...current, needsReconnect: false, lastWriteFailureAt: failedAt });
+  await updateReportDirectoryConfig(config.selectionId, (current) => ({
+    ...current, needsReconnect: false, lastWriteFailureAt: failedAt,
+  }));
 }
 
 export function classifyDirectoryError(error: unknown): ArtifactSaveFallbackReason {
@@ -173,6 +171,7 @@ export async function writeUniqueMarkdown(
   requestedFilename: string,
   markdown: string,
   beforeCreate?: (path: string) => Promise<void>,
+  beforeClose?: () => Promise<void>,
 ): Promise<{ requestedRelativePath: string; actualRelativePath: string }> {
   const directory = await createNestedDirectory(root, relativeFolder);
   const { filename, file } = await reserveFile(directory, relativeFolder, requestedFilename, beforeCreate);
@@ -181,6 +180,7 @@ export async function writeUniqueMarkdown(
   try {
     writable = await file.createWritable();
     await writable.write(markdown);
+    if (beforeClose) await beforeClose();
     // The browser stages the text elsewhere and replaces the file only on close.
     closing = true;
     await writable.close();
