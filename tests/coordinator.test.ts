@@ -25,6 +25,7 @@ const reportStorage = vi.hoisted(() => ({
     requestedRelativePath: `${folder}/${filename}`,
     actualRelativePath: `${folder}/${filename}`,
   })),
+  isReportFileEmpty: vi.fn(async (_root: FileSystemDirectoryHandle, _path: string) => false),
   markNeedsReconnect: vi.fn(async () => undefined),
   markWriteFailure: vi.fn(async () => undefined),
 }));
@@ -46,6 +47,7 @@ vi.mock('../src/report-storage', async (importOriginal) => ({
   UnverifiedWriteError: (await importOriginal<typeof import('../src/report-storage')>()).UnverifiedWriteError,
   classifyDirectoryError: () => 'write_failed',
   getReportDirectoryConfig: async () => reportStorage.config,
+  isReportFileEmpty: reportStorage.isReportFileEmpty,
   markReportDirectoryNeedsReconnect: reportStorage.markNeedsReconnect,
   markReportDirectoryWriteFailure: reportStorage.markWriteFailure,
   queryDirectoryPermission: async () => reportStorage.permission,
@@ -119,6 +121,7 @@ beforeEach(() => {
     requestedRelativePath: `${folder}/${filename}`,
     actualRelativePath: `${folder}/${filename}`,
   }));
+  reportStorage.isReportFileEmpty.mockReset().mockResolvedValue(false);
   reportStorage.markNeedsReconnect.mockReset().mockResolvedValue(undefined);
   reportStorage.markWriteFailure.mockReset().mockResolvedValue(undefined);
   vi.stubGlobal('browser', {
@@ -410,6 +413,94 @@ describe('coordinator run guards', () => {
       expect(platform.notify).not.toHaveBeenCalled();
     },
   );
+
+  it('tries the connected folder again after both destinations fail once', async () => {
+    reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+    reportStorage.writeUniqueMarkdown.mockRejectedValueOnce(new Error('drive disconnected'));
+    platform.downloadText.mockRejectedValueOnce(new Error('downloads unavailable'));
+    const stored = run({ grok: provider('grok', 655, 'failed') });
+    await putRun(stored);
+    const currentProvider = async () => (await getRun(stored.id))?.providerRuns.grok;
+
+    await saveAgain(stored.id, 'grok');
+    expect((await currentProvider())?.delivery?.state).toBe('queued');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+    try {
+      await coordinatorTestHooks.saves.resume();
+      await coordinatorTestHooks.saves.idle();
+    } finally { clock.mockRestore(); }
+
+    expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(2);
+    expect(platform.downloadText).toHaveBeenCalledTimes(1);
+    const saved = await currentProvider();
+    expect(saved?.delivery).toMatchObject({ state: 'saved', destination: 'directory' });
+    expect(saved?.saveReceipt).toMatchObject({ destination: 'directory' });
+    expect(saved?.saveReceipt?.fallbackReason).toBeUndefined();
+    expect(reportStorage.markNeedsReconnect).toHaveBeenCalledWith(reportStorage.config, false);
+    expect(platform.notify).not.toHaveBeenCalled();
+  });
+
+  describe('when the queue update after a failed folder write is rejected', () => {
+    async function failFolderWrite(tabId: number, rejections: number) {
+      reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
+      reportStorage.writeUniqueMarkdown.mockRejectedValueOnce(new Error('disk full'));
+      const stored = run({ grok: provider('grok', tabId, 'failed') });
+      await putRun(stored);
+      let remaining = rejections;
+      const original = IDBObjectStore.prototype.put;
+      const fault = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+        if (this.name === 'saves' && value.runId === stored.id && value.fallbackReason === 'write_failed'
+          && value.destination === undefined && remaining-- > 0) {
+          throw new DOMException('temporary quota failure', 'QuotaExceededError');
+        }
+        return original.call(this, value, key);
+      });
+      try { await saveAgain(stored.id, 'grok'); }
+      finally { fault.mockRestore(); }
+      return { stored, currentProvider: async () => (await getRun(stored.id))?.providerRuns.grok };
+    }
+
+    async function restartWorker() {
+      coordinatorTestHooks.resetBrowserSession();
+      await coordinatorTestHooks.saves.resume();
+      await coordinatorTestHooks.saves.idle();
+    }
+
+    it('repeats the update at once and finishes in Downloads without a sweep', async () => {
+      const { currentProvider } = await failFolderWrite(656, 1);
+      expect((await currentProvider())?.saveReceipt).toMatchObject({ destination: 'downloads', fallbackReason: 'write_failed' });
+      expect(platform.downloadText).toHaveBeenCalledTimes(1);
+      expect(platform.notify).not.toHaveBeenCalled();
+    });
+
+    it('sends the report to Downloads after a restart finds the file empty', async () => {
+      const { stored, currentProvider } = await failFolderWrite(657, Infinity);
+      expect((await currentProvider())?.delivery).toMatchObject({ state: 'saving', destination: 'directory' });
+      expect(platform.downloadText).not.toHaveBeenCalled();
+      reportStorage.isReportFileEmpty.mockResolvedValue(true);
+
+      await restartWorker();
+      expect(reportStorage.isReportFileEmpty).toHaveBeenCalledExactlyOnceWith(
+        reportStorage.config!.handle, `${stored.reportFolder}/FAILED-grok.md`,
+      );
+      expect(reportStorage.writeUniqueMarkdown).toHaveBeenCalledTimes(1);
+      expect(platform.downloadText).toHaveBeenCalledExactlyOnceWith(`${stored.downloadFolder}/FAILED-grok.md`, expect.any(String));
+      const saved = await currentProvider();
+      expect(saved?.delivery?.state).toBe('saved');
+      expect(saved?.saveReceipt).toMatchObject({ destination: 'downloads', fallbackReason: 'write_failed' });
+      expect(platform.notify).not.toHaveBeenCalled();
+    });
+
+    it('asks for a check after a restart if the file might hold the report', async () => {
+      const { stored, currentProvider } = await failFolderWrite(658, Infinity);
+      await restartWorker();
+      expect((await currentProvider())?.delivery).toMatchObject({
+        state: 'uncertain', destination: 'directory', path: `${stored.reportFolder}/FAILED-grok.md`,
+      });
+      expect(platform.downloadText).not.toHaveBeenCalled();
+      expect(platform.notify).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it('does not start a second copy when the directory write may already have finished', async () => {
     reportStorage.config = { handle: {} as FileSystemDirectoryHandle, displayName: 'Reports', configuredAt: 1, needsReconnect: false };
