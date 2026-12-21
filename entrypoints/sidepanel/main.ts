@@ -291,13 +291,18 @@ function diagnosticsPanel(): HTMLElement {
   const checkStatus = element('p', 'detail');
   checkStatus.setAttribute('role', 'status');
   const checkActions = element('div', 'actions');
+  const existingDraft = element('input');
+  existingDraft.type = 'checkbox';
+  const draftLabel = element('label', 'hint');
+  draftLabel.append(existingDraft, ' Use a synced draft when present');
   const test = button('Test provider setup', async () => {
     const provider = select.value as ProviderId;
     checkActions.replaceChildren();
     checkStatus.textContent = `Testing ${ADAPTERS[provider].label} in a new tab…`;
     select.disabled = true;
+    existingDraft.disabled = true;
     try {
-      const result = await sendRequest({ type: 'diagnostics:check-launch', provider });
+      const result = await sendRequest({ type: 'diagnostics:check-launch', provider, useExistingDraft: existingDraft.checked });
       if (!result.ok) throw new Error(result.error);
       if (!result.launchCheck) throw new Error('The provider did not return a launch check.');
       const { checkId, tabId, detail } = result.launchCheck;
@@ -310,11 +315,12 @@ function diagnosticsPanel(): HTMLElement {
       checkStatus.textContent = error instanceof Error ? error.message : 'Could not check provider setup.';
     } finally {
       select.disabled = false;
+      existingDraft.disabled = false;
     }
   }, 'secondary');
   const controls = element('div', 'actions');
   controls.append(select, test);
-  check.append(label, controls, element('p', 'hint', 'Tests an unsent sample in a new provider tab.'), checkStatus, checkActions);
+  check.append(label, controls, draftLabel, element('p', 'hint', 'Prepares the draft in a new tab and stops before Send.'), checkStatus, checkActions);
   panel.append(element('summary', '', 'Local diagnostics'),
     element('p', 'hint', 'The last 200 events stay in this browser. Match a run ID above to the events below. Queries, report text, paths and clipboard contents are excluded.'),
     check, actions, feedback, output);
