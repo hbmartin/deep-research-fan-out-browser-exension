@@ -33,44 +33,55 @@ function chooseResearch() {
   if (provider === 'grok') el('deep').setAttribute('aria-pressed', 'true');
   else if (provider === 'chatgpt') {
     editor.insertAdjacentHTML('beforeend', ' <span contenteditable="false" app-mention-name="deep-research" app-mention-path="app://connector_openai_deep_research">Deep research</span>');
-  } else if (provider === 'claude' || ['supported', 'changed-draft'].includes(scenario)) {
+  } else if (provider === 'claude' || ['supported', 'leftover-draft', 'changed-draft'].includes(scenario)) {
     el('research').innerHTML = selectedIndicator[provider];
   }
   el('menu').replaceChildren();
   el('tools')?.setAttribute('aria-expanded', 'false');
 }
 
-let instant = false;
-if (provider === 'chatgpt' && ['supported', 'plan-start'].includes(scenario)) {
+// Deep research is offered only while the picker reads Default at its lowest effort.
+const efforts = ['none', 'medium', 'high'];
+const picker = state.picker = { model: 'Astra', level: 2 };
+const instant = () => picker.model === 'Default' && picker.level === 0;
+if (provider === 'chatgpt' && ['supported', 'closing-picker', 'leftover-draft', 'plan-start'].includes(scenario)) {
   el('tools').insertAdjacentHTML('afterend', '<button id="reasoning" aria-label="Select ChatGPT model" aria-haspopup="menu" aria-expanded="false" data-selected-reasoning-effort="high">Astra High</button>');
   const model = el('reasoning');
+  const closePicker = () => {
+    model.setAttribute('aria-expanded', 'false');
+    el('menu').replaceChildren();
+    el('menu').removeAttribute('role');
+  };
   model.addEventListener('pointerdown', () => {
     model.setAttribute('aria-expanded', 'true');
     el('menu').setAttribute('role', 'menu');
-    el('menu').innerHTML = '<div id="list" role="menuitem" data-model-picker-view-toggle="true">Select model</div><div id="choices" aria-hidden="true" inert><div id="default" role="menuitemradio" aria-checked="false" tabindex="-1">Default</div></div><div id="power" role="menuitem" data-reasoning-slider="true" tabindex="-1">Power <span role="slider" aria-valuenow="2">2</span></div>';
-    el('list').addEventListener('click', () => {
-      el('choices').removeAttribute('aria-hidden');
-      el('choices').inert = false;
-    });
-    el('default').addEventListener('click', () => {
-      if (el('choices').inert) return;
-      el('default').setAttribute('aria-checked', 'true');
-      el('choices').setAttribute('aria-hidden', 'true');
-      el('choices').inert = true;
-    });
+    el('menu').innerHTML = `<div id="list" role="menuitem" data-model-picker-view-toggle="true">Select model</div>
+      <div id="choices" aria-hidden="true" inert>${['Default', 'Astra'].map((name) => (
+    `<div role="menuitemradio" aria-checked="${picker.model === name}" tabindex="-1">${name}</div>`)).join('')}</div>
+      <div id="power" role="menuitem" data-reasoning-slider="true" tabindex="-1">Power <span role="slider" aria-valuenow="${picker.level}">${picker.level}</span></div>`;
+    const choices = el('choices');
+    const showChoices = (shown) => {
+      choices.toggleAttribute('aria-hidden', !shown);
+      if (!shown) choices.setAttribute('aria-hidden', 'true');
+      choices.inert = !shown;
+    };
+    el('list').addEventListener('click', () => showChoices(true));
+    for (const choice of choices.children) {
+      choice.addEventListener('click', () => {
+        if (choices.inert) return;
+        picker.model = choice.textContent;
+        for (const item of choices.children) item.setAttribute('aria-checked', String(item === choice));
+        showChoices(false);
+        if (scenario === 'closing-picker') closePicker();
+      });
+    }
     el('power').addEventListener('keydown', (event) => {
-      if (event.key === 'ArrowLeft' && el('default').getAttribute('aria-checked') === 'true') {
-        const slider = el('power').querySelector('[role="slider"]');
-        const next = Number(slider.getAttribute('aria-valuenow')) - 1;
-        slider.setAttribute('aria-valuenow', String(next));
-        if (next === 0) {
-          instant = true;
-          model.setAttribute('data-selected-reasoning-effort', 'none');
-        }
-      } else if (event.key === 'Escape') {
-        model.setAttribute('aria-expanded', 'false');
-        el('menu').replaceChildren();
-      }
+      if (event.key === 'Escape') return closePicker();
+      const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+      if (!step || (step < 0 && picker.model !== 'Default')) return;
+      picker.level = Math.min(2, Math.max(0, picker.level + step));
+      el('power').querySelector('[role="slider"]').setAttribute('aria-valuenow', String(picker.level));
+      model.setAttribute('data-selected-reasoning-effort', efforts[picker.level]);
     });
   });
 }
@@ -79,12 +90,13 @@ if (scenario === 'existing-draft' && provider === 'gemini') {
   editor.innerText = 'Existing draft from the account.';
   enableGeminiSend();
 }
+if (scenario === 'leftover-draft') editor.innerText = 'A question left over from last week.';
 if (scenario === 'duplicated-sample' && provider === 'chatgpt') {
   const sample = 'Compare two ways to reduce food waste at home.\nSummarize the evidence.';
   editor.innerText = sample + sample;
 }
 if (provider === 'grok') setTimeout(() => editor.setAttribute('contenteditable', 'true'), 250);
-if (provider === 'grok' && ['supported', 'completed-reports'].includes(scenario)) {
+if (provider === 'grok' && ['supported', 'leftover-draft', 'stuck', 'completed-reports'].includes(scenario)) {
   el('model').insertAdjacentHTML('afterend', '<button id="deep" aria-label="DeepSearch" aria-pressed="false">DeepSearch</button>');
   el('deep').addEventListener('click', chooseResearch);
 }
@@ -112,7 +124,7 @@ function toggleTools() {
   state.opens++;
   el('tools').setAttribute('aria-expanded', 'true');
   el('menu').innerHTML = {
-    chatgpt: instant
+    chatgpt: instant()
       ? '<button id="choice" data-plugin-impression-id="connector_openai_deep_research"><span>Deep research</span><span>Get a detailed report</span></button>'
       : '<button>Web search</button>',
     claude: '<div id="choice" data-testid="add-menu-research" role="menuitemcheckbox" aria-checked="false">Research</div>',
@@ -133,12 +145,12 @@ if (provider === 'claude') {
 editor.addEventListener('paste', (event) => {
   state.paste++;
   // Cover native fallback and a paste handler that commits in a microtask.
-  if (provider === 'grok' || (provider === 'gemini' && scenario === 'supported')) return;
+  if (provider === 'grok' || (provider === 'gemini' && ['supported', 'leftover-draft'].includes(scenario))) return;
   event.preventDefault();
   const text = event.clipboardData.getData('text/plain');
   queueMicrotask(() => {
     editor.innerText = scenario === 'changed-draft' && provider === 'gemini' ? text + '\n' + text
-      : provider === 'chatgpt' ? editor.innerText + text : text;
+      : provider === 'chatgpt' || scenario === 'leftover-draft' ? editor.innerText.trim() + text : text;
     if (provider === 'gemini') setTimeout(enableGeminiSend, 700);
   });
 });
