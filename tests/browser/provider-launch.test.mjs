@@ -11,6 +11,7 @@ import { chromium } from 'playwright';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const fixtureDir = join(root, 'tests/fixtures/provider-launch');
+const planHost = 'connector-id-dfbccc248e43b6fe7d187129e21b5ec8.web-sandbox.oaiusercontent.com';
 const providers = new Map([
   ['chatgpt.com', 'chatgpt'],
   ['claude.ai', 'claude'],
@@ -43,11 +44,13 @@ async function openFixtureBrowser(t) {
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key,
     '-out', cert, '-days', '1', '-subj', '/CN=provider-fixture'], { stdio: 'ignore' });
   const script = await readFile(join(fixtureDir, 'page.js'));
+  const planMarkup = await readFile(join(fixtureDir, 'chatgpt-plan.html'));
   const markup = new Map(await Promise.all([...providers.values()].map(async (provider) => [
     provider, await readFile(join(fixtureDir, `${provider}.html`), 'utf8'),
   ])));
   let scenario = 'supported';
   server = createServer({ key: await readFile(key), cert: await readFile(cert) }, (request, response) => {
+    if (request.headers.host === planHost) return response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(planMarkup);
     const provider = providers.get(request.headers.host);
     if (!provider) return response.writeHead(404).end();
     if (request.url === '/fixture.js') return response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(script);
@@ -59,7 +62,7 @@ async function openFixtureBrowser(t) {
   });
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   const endpoint = `127.0.0.1:${server.address().port}`;
-  const hostRules = [...providers.keys()].map((host) => `MAP ${host} ${endpoint}`).concat('MAP * ~NOTFOUND').join(',');
+  const hostRules = [...providers.keys(), planHost].map((host) => `MAP ${host} ${endpoint}`).concat('MAP * ~NOTFOUND').join(',');
   const executablePath = process.env.CHROMIUM_EXECUTABLE;
   browser = await chromium.launchPersistentContext(join(temp, 'profile'), {
     ...(executablePath ? { executablePath } : { channel: 'chromium' }),
@@ -224,4 +227,47 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
   for (const privateText of [sample.split('\n')[0], query.split('\n')[0], 'Existing draft from the account.', 'https://']) {
     assert.ok(!exported.includes(privateText), `Diagnostics retained private data matching ${privateText}`);
   }
+});
+
+test('ChatGPT starts the embedded plan once in a run-owned conversation', { timeout: 40_000 }, async (t) => {
+  const { browser, panel, useScenario } = await openFixtureBrowser(t);
+  useScenario('plan-start');
+  await panel.getByLabel('Research query').fill(query);
+  await panel.getByRole('button', { name: 'Run deep research', exact: true }).click();
+
+  const deadline = Date.now() + 8000;
+  let tab = providerTabs(browser).get('chatgpt');
+  while (!tab && Date.now() < deadline) {
+    await delay(100);
+    tab = providerTabs(browser).get('chatgpt');
+  }
+  assert.ok(tab, 'Expected a ChatGPT tab');
+  const card = (page, index = 0) => page.locator('iframe[title="Deep research"]').nth(index)
+    .contentFrame().frameLocator('iframe#root');
+  try {
+    await card(tab).getByRole('button', { name: 'Stop research' }).waitFor();
+  } catch (error) {
+    const runs = await panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs);
+    const frames = await Promise.all(tab.frames().map(async (frame) => ({
+      url: frame.url(),
+      controls: await frame.getByRole('button').allTextContents(),
+    })));
+    throw new Error(`ChatGPT plan did not start: ${JSON.stringify({ frames, provider: runs[0]?.providerRuns?.chatgpt })}`, { cause: error });
+  }
+  assert.equal(await card(tab).getByRole('main').getAttribute('data-starts'), '1');
+  assert.deepEqual((await readFixture(tab)).sent, [{ text: query, mode: true }]);
+  const runs = await panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs);
+  assert.equal(runs[0]?.providerRuns?.chatgpt?.status, 'researching');
+
+  await tab.evaluate(() => {
+    const frame = document.querySelector('iframe[title="Deep research"]');
+    frame.after(frame.cloneNode());
+  });
+  await card(tab, 1).getByRole('button', { name: /^Start/ }).waitFor();
+  const unowned = await browser.newPage();
+  await unowned.goto('https://chatgpt.com/c/manual-plan');
+  await card(unowned).getByRole('button', { name: /^Start/ }).waitFor();
+  await delay(900);
+  assert.equal(await card(tab, 1).getByRole('main').getAttribute('data-starts'), '0');
+  assert.equal(await card(unowned).getByRole('main').getAttribute('data-starts'), '0');
 });

@@ -70,13 +70,13 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
   chatgpt: {
     // Success markers verified in tests/fixtures/chatgpt-copy-feedback.json.
     copySuccessSelector: '[data-copy-state="copied"], svg use[href="#lightweight-conversation-check"]',
-    id: 'chatgpt', label: 'ChatGPT', version: 'chatgpt@0.2.4', origin: 'https://chatgpt.com', entryUrl: 'https://chatgpt.com/',
+    id: 'chatgpt', label: 'ChatGPT', version: 'chatgpt@0.2.5', origin: 'https://chatgpt.com', entryUrl: 'https://chatgpt.com/',
     entryPathPatterns: [/^\/$/],
     conversationPathPatterns: [/^\/c\/[^/]+$/, /^\/g\/[^/]+\/c\/[^/]+$/],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
     draftInsertion: 'native-first',
     clarifyingPromptPattern: /^(?:(?:great|thanks|thank you|sure|certainly|absolutely|of course|i can help with that)[^.!?]{0,120}[.!?—,:-]\s*)?(?:before i begin\b|could you (?:please )?(?:clarify|specify)\b)/i,
-    progressResponsePattern: commonProgressResponse,
+    progressResponsePattern: new RegExp(`${commonProgressResponse.source}|^deep research has started working on (?:your|this) request\\b`, 'i'),
     quotaResponsePattern: commonQuotaResponse,
     unavailableResearchMessage: 'ChatGPT did not show Deep research. If Instant is available, switch to it and reopen the + menu.',
     selectors: {

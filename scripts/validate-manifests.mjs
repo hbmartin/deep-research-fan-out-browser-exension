@@ -35,6 +35,7 @@ const origins = [
   'https://claude.ai/*',
   'https://gemini.google.com/*',
   'https://grok.com/*',
+  'https://connector-id-dfbccc248e43b6fe7d187129e21b5ec8.web-sandbox.oaiusercontent.com/*',
   'https://vertexaisearch.cloud.google.com/*',
 ];
 
@@ -61,7 +62,9 @@ for (const manifest of [chrome, firefox]) {
   assert(manifest.omnibox?.keyword === 'dr', 'Omnibox keyword must be dr.');
   assert(!JSON.stringify(manifest).includes('<all_urls>'), 'Broad host access is forbidden.');
   const matches = manifest.content_scripts?.flatMap((script) => script.matches ?? []) ?? [];
-  assertExactPatterns(matches, origins.slice(0, 4), 'Provider content scripts');
+  assertExactPatterns(matches, origins.slice(0, 5), 'Provider content scripts');
+  const planScript = manifest.content_scripts.find((script) => script.matches?.includes(origins[4]));
+  assert(planScript?.all_frames === true && planScript.matches.length === 1, 'ChatGPT plan script must be limited to its embedded app origin.');
 }
 
 console.log('Chrome and Firefox manifests satisfy release invariants.');

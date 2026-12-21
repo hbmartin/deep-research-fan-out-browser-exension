@@ -4,6 +4,15 @@ const el = (id) => document.getElementById(id);
 const editor = el('prompt-textarea');
 const state = window.fixtureState = { sent: [], paste: 0, beforeInput: 0, nativeInput: 0, mode: false, opens: 0, voice: 0 };
 
+function addChatGptPlan() {
+  const frame = document.createElement('iframe');
+  frame.title = 'Deep research';
+  frame.src = 'https://connector-id-dfbccc248e43b6fe7d187129e21b5ec8.web-sandbox.oaiusercontent.com/?app=skybridge';
+  frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
+  el('research').append(frame);
+}
+if (provider === 'chatgpt' && location.pathname === '/c/manual-plan') addChatGptPlan();
+
 let geminiCanSend = false;
 function syncGeminiSend() {
   el('send').disabled = !geminiCanSend || document.visibilityState !== 'visible';
@@ -32,7 +41,7 @@ function chooseResearch() {
 }
 
 let instant = false;
-if (provider === 'chatgpt' && scenario === 'supported') {
+if (provider === 'chatgpt' && ['supported', 'plan-start'].includes(scenario)) {
   el('tools').insertAdjacentHTML('afterend', '<button id="reasoning" aria-label="Select ChatGPT model" aria-haspopup="menu" aria-expanded="false" data-selected-reasoning-effort="high">Astra High</button>');
   const model = el('reasoning');
   model.addEventListener('pointerdown', () => {
@@ -143,5 +152,10 @@ el('send').addEventListener('click', () => {
   const text = mention ? editor.innerText.slice(0, -mention.innerText.length).trimEnd() : editor.innerText;
   state.sent.push({ text, mode: state.mode });
   editor.replaceChildren();
-  el('research').insertAdjacentHTML('beforeend', '<button data-testid="stop-button" aria-label="Stop response">Stop</button>');
+  if (provider === 'chatgpt' && scenario === 'plan-start') {
+    history.pushState(null, '', '/c/fan-out-plan');
+    addChatGptPlan();
+  } else {
+    el('research').insertAdjacentHTML('beforeend', '<button data-testid="stop-button" aria-label="Stop response">Stop</button>');
+  }
 });

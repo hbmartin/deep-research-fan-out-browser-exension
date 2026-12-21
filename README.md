@@ -33,6 +33,8 @@ For a launch problem, choose a provider and select **Test provider setup**. The 
 
 The browser briefly activates each provider tab during setup so its editor and Send control can load. Research runs in parallel after submission.
 
+For ChatGPT conversations launched by the extension, the Start button in the Deep Research plan is clicked automatically once the plan appears.
+
 When Grok’s DeepSearch control is unavailable, the extension checks for Expert mode and adds a request for live search and source links to the Grok draft. The launch trace identifies the Expert path.
 
 | Events | What to check |

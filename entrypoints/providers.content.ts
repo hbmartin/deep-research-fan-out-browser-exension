@@ -1,6 +1,7 @@
 import TurndownService from 'turndown';
 import { ADAPTERS, classifyProviderPage, conversationKeysMatch, GROK_EXPERT_OPTION, GROK_EXPERT_SELECTED, GROK_MODEL_PICKER, normalizeConversationKey, providerFromLocation, type ProviderAdapter, type ProviderPageIdentity, type SelectorChain } from '@/src/adapters';
 import { tokenContainment } from '@/src/citations';
+import { isChatGptPlanUrl } from '@/src/chatgpt-plan';
 import { createFinalResponseBaseline, createResponseSnapshot, domCitationCount, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, normalizeActivityText, responseFingerprint, shouldOpenSourceToggle, sourceToggleState, type FinalResponseBaseline, type ResponseSnapshot, type StableResponseCandidate } from '@/src/dom-capture';
 import { ContentMessageError, sendContentMessage } from '@/src/content-messaging';
 import { PROGRESS_TRAILING_DURATION } from '@/src/durations';
@@ -548,18 +549,21 @@ async function automate(run: ActiveRun, record: RecordLaunchStep): Promise<void>
     return;
   }
   const { composer, submit } = preparation;
+  const existingChatGptPlan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : null;
   run.submissionAttempted = true;
   record({ stage: 'result', outcome: 'ready_to_send' });
   if (submit) submit.click();
   else submitWithEnter(composer);
   const submitted = await waitFor(() => {
+    const chatgptPlan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : null;
+    if (chatgptPlan && chatgptPlan !== existingChatGptPlan) return composer;
     const text = composer instanceof HTMLTextAreaElement ? composer.value : composer.textContent ?? '';
     const latestResponse = candidateResponseRoots(adapter).at(-1) ?? null;
     const streaming = findStreamingIndicator(adapter, latestResponse);
     const plan = adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
     const responseStarted = isNewFinalResponse(latestResponse, submissionBaseline);
     return !text.trim() && (isInteractiveProgressIndicator(streaming) || plan || responseStarted) ? composer : null;
-  }, 5000);
+  }, adapter.id === 'chatgpt' ? 15000 : 5000);
   assertCurrent(run);
   beginMonitoring();
   if (!submitted) {
@@ -708,6 +712,11 @@ function isModalBlockedControl(control: HTMLElement, root: HTMLElement): boolean
   const rootObscurers = obscuringAncestors(root);
   return rootObscurers.size > 0
     && Array.from(obscuringAncestors(control)).some((ancestor) => rootObscurers.has(ancestor));
+}
+
+function findChatGptPlanFrame(): HTMLElement | null {
+  return findAll([{ kind: 'css', value: 'iframe[title="Deep research" i]' }])
+    .find((frame) => isChatGptPlanUrl(frame.getAttribute('src') ?? undefined)) ?? null;
 }
 
 function findStreamingIndicator(adapter: ProviderAdapter, root?: HTMLElement | null): HTMLElement | null {
@@ -1308,7 +1317,7 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
   const existingRoots = completedResponseRootsForCandidates(adapter, existingCandidates);
   const latestExistingResponse = existingCandidates.at(-1) ?? null;
   const streaming = findStreamingIndicator(adapter, latestExistingResponse);
-  const plan = adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
+  const plan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
   const setup = isSetupProviderStatus(event.status);
   const resumedSubmissionConfirmed = !setup && event.status === 'submitting'
     && (Boolean(streaming) || Boolean(plan));
@@ -1379,6 +1388,12 @@ export default defineContentScript({
       if (message.type === 'content:ping' && message.provider === provider) return { ok: true };
       if (message.type === 'content:check-launch' && message.provider === provider) {
         return checkLaunch(ADAPTERS[provider], invalidated.signal, message.useExistingDraft);
+      }
+      if (message.type === 'chatgpt:check-plan-owner' && provider === 'chatgpt') {
+        if (!active || active.id !== message.runId || active.stopped || active.captureSent || !active.submissionAttempted) return false;
+        const page = observeConversation(active);
+        return page.kind === 'conversation' && conversationKeysMatch(active.conversationKey, page.key, provider)
+          && conversationKeysMatch(page.key, message.conversationKey, provider) && !!findChatGptPlanFrame();
       }
       if (message.type === 'content:start' && message.provider === provider) {
         const attachment = start(message).catch((error) => console.error('Provider startup could not finish.', error));

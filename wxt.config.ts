@@ -1,4 +1,5 @@
 import { defineConfig } from 'wxt';
+import { CHATGPT_PLAN_MATCH } from './src/chatgpt-plan';
 
 const providerOrigins = [
   'https://chatgpt.com/*',
@@ -28,6 +29,7 @@ export default defineConfig({
     ],
     host_permissions: [
       ...providerOrigins,
+      CHATGPT_PLAN_MATCH,
       'https://vertexaisearch.cloud.google.com/*',
     ],
     omnibox: { keyword: 'dr' },

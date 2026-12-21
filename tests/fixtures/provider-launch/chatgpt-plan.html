@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<iframe id="root" sandbox="allow-scripts allow-same-origin"></iframe>
+<script>
+  const plan = document.getElementById('root').contentDocument;
+  plan.body.innerHTML = `<main data-starts="0">
+    <h2>Proposed research plan</h2>
+    <ul><li>Compare the evidence.</li></ul>
+    <button>Edit</button><button>Cancel</button>
+    <button>Start<span>Plan starts in 30 seconds.</span><span>30</span></button>
+  </main>`;
+  plan.querySelector('button:last-child').addEventListener('click', (event) => {
+    const main = plan.querySelector('main');
+    main.dataset.starts = String(Number(main.dataset.starts) + 1);
+    event.currentTarget.textContent = 'Stop research';
+  });
+</script>

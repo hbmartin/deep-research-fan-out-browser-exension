@@ -1,6 +1,7 @@
 import { ADAPTERS, classifyProviderPage, conversationKeysMatch, isProviderUrl, normalizeConversationKey, providerFromUrl, type ProviderPageIdentity } from './adapters';
 import { buildArtifact, buildCurrentResponseCopy } from './artifacts';
 import { reconcileCitations, tokenContainment, tokenSimilarity } from './citations';
+import { isChatGptPlanUrl } from './chatgpt-plan';
 import { db, queueFailure, acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, CaptureJobReviewRequiredError, captureId, captureJobIsEligible, clearCaptureRecovery, commitCaptureJob, deleteJob, discardBlockedCaptureJob, getCapture, getJob, getRedirect, getRun, inspectCaptureJob, inspectCaptureRecovery, isUsableCaptureJobReport, listPausedCaptureJobIds, listRuns, MAX_CAPTURE_ATTEMPTS, nextCaptureJob, normalizeCaptureRecovery, orphanCaptureJob, ORPHAN_JOB_RETENTION_MS, pruneExpiredRedirects, putJob, putRedirect, putRun, scheduleCaptureRecovery, type CaptureJobCursor, type CaptureRecoveryInspection, type CaptureRecoveryNormalization } from './db';
 import { NAVIGATION_DEFERRAL_MS } from './durations';
 import { grokExpertQuery, LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep } from './launch-trace';
@@ -1804,10 +1805,44 @@ async function interruptRemovedTab(tabId: number): Promise<void> {
   if (changed) await broadcastRuns();
 }
 
+async function authorizeChatGptPlanStart(sender: Browser.runtime.MessageSender): Promise<'start' | 'waiting' | 'denied'> {
+  const tabId = sender.tab?.id;
+  const url = sender.tab?.url;
+  if (tabId === undefined || !url || !sender.frameId || !isChatGptPlanUrl(sender.url)
+    || (sender.documentLifecycle && sender.documentLifecycle !== 'active')) return 'denied';
+  const page = classifyProviderPage(url, 'chatgpt');
+  if (page.kind !== 'conversation') return 'denied';
+  const sessionId = await getBrowserSessionId();
+  const run = (await listRuns()).find((item) => item.browserSessionId === sessionId && item.providerRuns.chatgpt?.tabId === tabId);
+  if (!run || run.providerRuns.chatgpt?.chatgptPlanStartAuthorized) return 'denied';
+  const owned = await browser.tabs.sendMessage(tabId, {
+    type: 'chatgpt:check-plan-owner', runId: run.id, conversationKey: page.key,
+  }, { frameId: 0 }).catch(() => false);
+  if (owned !== true) return 'waiting';
+  const { value } = await mutateStoredRun<'start' | 'waiting' | 'denied'>(run.id, (current) => {
+    const provider = current.providerRuns.chatgpt;
+    if (!provider || provider.tabId !== tabId || provider.chatgptPlanStartAuthorized || provider.detachedAt !== undefined
+      || !['submitting', 'researching', 'awaiting_user'].includes(provider.status)) return 'denied';
+    if (provider.conversationKey && !conversationKeysMatch(provider.conversationKey, page.key, 'chatgpt')) return 'denied';
+    provider.conversationKey = page.key;
+    provider.chatgptPlanStartAuthorized = true;
+    if (provider.status === 'submitting' || provider.status === 'awaiting_user') {
+      provider.status = 'researching';
+      provider.statusDetail = undefined;
+      provider.submittedAt ??= Date.now();
+      current.status = deriveRunStatus(current);
+    }
+    return 'start';
+  });
+  if (value === 'start') void broadcastRuns();
+  return value;
+}
+
 async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.MessageSender): Promise<RuntimeResponse> {
   if (handleOffscreenResponse(message)) return { ok: true };
   try {
     switch (message.type) {
+      case 'chatgpt:check-plan-start': return { ok: true, chatgptPlan: await authorizeChatGptPlanStart(sender) };
       case 'runs:list': return { ok: true, runs: await listRuns() };
       case 'run:start': return { ok: true, run: await createRun(message.query, message.windowId) };
       case 'run:rerun': {
