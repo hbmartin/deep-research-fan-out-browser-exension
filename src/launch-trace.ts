@@ -1,8 +1,15 @@
 export const LAUNCH_CHECK_QUERY = 'Compare two ways to reduce food waste at home.\nSummarize the evidence.';
 export const LAUNCH_CHECK_TIMEOUT_MS = 35_000;
+export const GROK_EXPERT_INSTRUCTION = 'Use live web search to investigate the question, and search X where relevant. Follow the source constraints above, cross-check key claims, and cite the sources with links.';
+
+export function grokExpertQuery(query: string): string {
+  return query.trimEnd().endsWith(GROK_EXPERT_INSTRUCTION) ? query : `${query}\n${GROK_EXPERT_INSTRUCTION}`;
+}
+
+export type LaunchResearchMode = 'research' | 'grok-expert';
 
 export const LAUNCH_STAGES = [
-  'attachment', 'composer', 'modeEntry', 'modePrerequisite', 'modeSubmenu', 'modeOption', 'modeConfirmed', 'draft', 'submitButton', 'result',
+  'attachment', 'composer', 'modeEntry', 'modePrerequisite', 'modeSubmenu', 'modeOption', 'modeConfirmed', 'expertModel', 'draft', 'submitButton', 'result',
 ] as const;
 export const LAUNCH_OUTCOMES = [
   'found', 'missing', 'opened', 'selected', 'confirmed', 'cleared', 'matched', 'unchanged', 'changed', 'handled',

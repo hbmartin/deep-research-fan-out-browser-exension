@@ -3,7 +3,7 @@ import { buildArtifact, buildCurrentResponseCopy } from './artifacts';
 import { reconcileCitations, tokenContainment, tokenSimilarity } from './citations';
 import { db, queueFailure, acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, CaptureJobReviewRequiredError, captureId, captureJobIsEligible, clearCaptureRecovery, commitCaptureJob, deleteJob, discardBlockedCaptureJob, getCapture, getJob, getRedirect, getRun, inspectCaptureJob, inspectCaptureRecovery, isUsableCaptureJobReport, listPausedCaptureJobIds, listRuns, MAX_CAPTURE_ATTEMPTS, nextCaptureJob, normalizeCaptureRecovery, orphanCaptureJob, ORPHAN_JOB_RETENTION_MS, pruneExpiredRedirects, putJob, putRedirect, putRun, scheduleCaptureRecovery, type CaptureJobCursor, type CaptureRecoveryInspection, type CaptureRecoveryNormalization } from './db';
 import { NAVIGATION_DEFERRAL_MS } from './durations';
-import { LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep } from './launch-trace';
+import { grokExpertQuery, LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep } from './launch-trace';
 import type { ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot, RuntimeErrorCode, RuntimeRequest, RuntimeResponse } from './messages';
 import { createPlatform, handleOffscreenResponse, sendTabEvent, type BrowserPlatform } from './platform';
 import { errorKind, readDiagnostics, trace, traceLaunch } from './diagnostics';
@@ -491,6 +491,7 @@ async function mutateProvider(
   reason?: ContentStateReason,
   conversationKey?: string,
   sender?: Browser.runtime.MessageSender,
+  grokExpert?: boolean,
 ): Promise<Run> {
   const { run, value: changed } = await mutateStoredRun(runId, (storedRun) => {
     const providerRun = storedRun.providerRuns[provider];
@@ -513,7 +514,11 @@ async function mutateProvider(
       providerRun.conversationKey = verifiedPage.conversationKey ?? previousConversationKey;
     }
     const timeout = reason === 'research_timeout' && status === 'manual_required';
-    const changed = providerRun.status !== status || providerRun.statusDetail !== detail;
+    const query = provider === 'grok' && status === 'submitting'
+      ? composeQuery(storedRun.query, providerRun.appendString) : providerRun.submittedQuery;
+    const submittedQuery = provider === 'grok' && status === 'submitting' && grokExpert === true ? grokExpertQuery(query) : query;
+    const changed = providerRun.status !== status || providerRun.statusDetail !== detail || providerRun.submittedQuery !== submittedQuery;
+    providerRun.submittedQuery = submittedQuery;
     const firstTimeout = timeout && providerRun.researchTimedOutAt === undefined;
     const enteredResearch = status === 'researching' && providerRun.status !== 'researching';
     const refreshedResearchInterval = status === 'researching' && submittedAt !== undefined
@@ -1922,7 +1927,7 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
       case 'content:state': {
         const run = await mutateProvider(
           message.runId, message.provider, message.status, message.detail,
-          message.submittedAt, message.reason, message.conversationKey, sender,
+          message.submittedAt, message.reason, message.conversationKey, sender, message.grokExpert,
         );
         return { ok: true, providerState: providerSnapshot(run.providerRuns[message.provider]!) };
       }

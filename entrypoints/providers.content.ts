@@ -1,11 +1,11 @@
 import TurndownService from 'turndown';
-import { ADAPTERS, classifyProviderPage, conversationKeysMatch, normalizeConversationKey, providerFromLocation, type ProviderAdapter, type ProviderPageIdentity, type SelectorChain } from '@/src/adapters';
+import { ADAPTERS, classifyProviderPage, conversationKeysMatch, GROK_EXPERT_OPTION, GROK_EXPERT_SELECTED, GROK_MODEL_PICKER, normalizeConversationKey, providerFromLocation, type ProviderAdapter, type ProviderPageIdentity, type SelectorChain } from '@/src/adapters';
 import { tokenContainment } from '@/src/citations';
 import { createFinalResponseBaseline, createResponseSnapshot, domCitationCount, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, normalizeActivityText, responseFingerprint, shouldOpenSourceToggle, sourceToggleState, type FinalResponseBaseline, type ResponseSnapshot, type StableResponseCandidate } from '@/src/dom-capture';
 import { ContentMessageError, sendContentMessage } from '@/src/content-messaging';
 import { PROGRESS_TRAILING_DURATION } from '@/src/durations';
 import { currentText, draftMatches, hasOtherDraft, injectQuery, submitWithEnter } from '@/src/injection';
-import { collectLaunchSteps, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep, type RecordLaunchStep } from '@/src/launch-trace';
+import { collectLaunchSteps, grokExpertQuery, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchResearchMode, type LaunchStep, type RecordLaunchStep } from '@/src/launch-trace';
 import type { BackgroundEvent, ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot } from '@/src/messages';
 import { findAll, findElement, findElementMatch } from '@/src/selectors';
 import { captureGrokResearchTrail } from '@/src/sources';
@@ -117,7 +117,7 @@ function applyProviderState(run: ActiveRun, snapshot: ProviderSnapshot): void {
   if (isTerminalProviderStatus(snapshot.status)) stopRun(run);
 }
 
-async function report(status: ProviderRunStatus, detail?: string, submittedAt?: number, reason?: ContentStateReason): Promise<void> {
+async function report(status: ProviderRunStatus, detail?: string, submittedAt?: number, reason?: ContentStateReason, grokExpert?: boolean): Promise<void> {
   if (!active) return;
   const run = active;
   assertCurrent(run);
@@ -129,6 +129,7 @@ async function report(status: ProviderRunStatus, detail?: string, submittedAt?: 
   await run.reporter.report({
     type: 'content:state', runId: run.id, provider: run.adapter.id,
     status, detail, submittedAt: reportSubmittedAt, reason, conversationKey: run.conversationKey,
+    ...(grokExpert ? { grokExpert } : {}),
   });
   if (reason === 'provider_navigation') {
     const page = classifyProviderPage(location.href, run.adapter.id);
@@ -318,13 +319,48 @@ async function confirmResearchMode(
   return false;
 }
 
+type ModeActivation = { mode: LaunchResearchMode } | { error: string };
+
+async function activateGrokModelPicker(signal: AbortSignal, record: RecordLaunchStep): Promise<ModeActivation> {
+  const adapter = ADAPTERS.grok;
+  const picker = await waitFor(() => findElement(GROK_MODEL_PICKER), 1500, signal);
+  signal.throwIfAborted();
+  if (!picker) {
+    record({ stage: 'expertModel', outcome: 'missing' });
+    return { error: 'Grok did not offer DeepSearch or Expert mode.' };
+  }
+  const option = () => findElementMatch(adapter.selectors.modeOption) ?? findElementMatch(GROK_EXPERT_OPTION);
+  const expanded = () => picker.getAttribute('aria-expanded') === 'true' ? picker : null;
+  if (!expanded() && !option()) await openMenu(picker, () => option()?.element ?? expanded(), signal);
+  const choice = await waitFor(option, 1500, signal);
+  signal.throwIfAborted();
+  const deepSearch = findElementMatch(adapter.selectors.modeOption);
+  if (deepSearch && deepSearch.element === choice?.element) {
+    deepSearch.element.click();
+    record({ stage: 'modeOption', outcome: 'selected', selectorIndex: deepSearch.selectorIndex });
+    return await confirmResearchMode(adapter, signal, record, 3000)
+      ? { mode: 'research' } : { error: 'Could not verify Grok DeepSearch.' };
+  }
+
+  if (choice && choice.element.getAttribute('aria-checked') !== 'true') {
+    choice.element.click();
+    record({ stage: 'expertModel', outcome: 'selected' });
+  } else if (expanded()) {
+    pressMenuKey(choice?.element ?? picker, 'Escape');
+  }
+  const selected = await waitFor(() => findElement(GROK_EXPERT_SELECTED), 1500, signal);
+  signal.throwIfAborted();
+  record({ stage: 'expertModel', outcome: selected ? 'confirmed' : 'missing' });
+  return selected ? { mode: 'grok-expert' } : { error: 'Grok did not offer DeepSearch or a selectable Expert mode.' };
+}
+
 async function activateResearchMode(
   adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep,
-): Promise<string | undefined> {
+): Promise<ModeActivation> {
   const initial = findElementMatch(adapter.selectors.modeConfirmed);
   if (initial) {
     record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: initial.selectorIndex });
-    return;
+    return { mode: 'research' };
   }
   let { entry, choice, selected } = await findResearchControl(adapter, signal, record, 3000);
   if (adapter.id === 'chatgpt' && !choice && !selected && entry) {
@@ -341,28 +377,30 @@ async function activateResearchMode(
   }
   if (selected) {
     record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: selected.selectorIndex });
-    return;
+    return { mode: 'research' };
   }
   if (!choice) {
     record({ stage: 'modeOption', outcome: 'missing' });
-    return adapter.unavailableResearchMessage ?? (entry
-      ? 'Could not find the deep research mode option.' : 'Could not find the deep research mode control.');
+    if (adapter.id === 'grok') return activateGrokModelPicker(signal, record);
+    return { error: adapter.unavailableResearchMessage ?? (entry
+      ? 'Could not find the deep research mode option.' : 'Could not find the deep research mode control.') };
   }
   if (choice.element.getAttribute('aria-checked') !== 'true') {
     choice.element.click();
     record({ stage: 'modeOption', outcome: 'selected', selectorIndex: choice.selectorIndex });
   }
   if (!(await confirmResearchMode(adapter, signal, record, adapter.confirmModeInMenu ? 300 : 3000))) {
-    return 'Could not confirm deep research mode. Set it manually and send.';
+    return { error: 'Could not confirm deep research mode. Set it manually and send.' };
   }
+  return { mode: 'research' };
 }
 
 type LaunchPreparation =
-  | { ready: true; composer: HTMLElement; submit?: HTMLElement; existingDraft: boolean }
+  | { ready: true; composer: HTMLElement; submit?: HTMLElement; existingDraft: boolean; researchMode: LaunchResearchMode }
   | { ready: false; status: 'manual_required' | 'unauthenticated' | 'quota_exhausted'; detail: string };
 type LaunchMode =
   | { dryRun: true; useExistingDraft?: boolean }
-  | { dryRun: false; reportPhase: (status: 'setting_mode' | 'submitting') => Promise<void> };
+  | { dryRun: false; reportPhase: (status: 'setting_mode' | 'submitting', grokExpert?: boolean) => Promise<void> };
 
 async function prepareLaunch(
   adapter: ProviderAdapter, query: string, signal: AbortSignal, record: RecordLaunchStep,
@@ -425,41 +463,52 @@ async function prepareLaunch(
   if (adapter.id === 'chatgpt' && !await fillDraft()) return draftError();
   if (!mode.dryRun) await mode.reportPhase('setting_mode');
   signal.throwIfAborted();
-  const modeError = await activateResearchMode(adapter, signal, record);
-  if (!modeError && !mode.dryRun) await mode.reportPhase('submitting');
+  const activation = await activateResearchMode(adapter, signal, record);
+  const grokExpert = 'mode' in activation && activation.mode === 'grok-expert';
+  if ('mode' in activation && !mode.dryRun) await mode.reportPhase('submitting', grokExpert);
   signal.throwIfAborted();
   composer = findElementMatch(selectors.composer);
   const draftBlock = composer && checkComposer(composer.element);
   if (draftBlock) return draftBlock;
+  if (grokExpert) {
+    const expertQuery = grokExpertQuery(query);
+    if (existingDraft && expertQuery !== query) {
+      record({ stage: 'draft', outcome: 'draft_present' });
+      return { ready: false, status: 'manual_required', detail: 'Expert mode verified. Run the sample check to verify the cited-search instruction. The existing draft was preserved.' };
+    }
+    query = expertQuery;
+  }
   const filled = adapter.id === 'chatgpt' ? !!composer && draftMatches(composer.element, query) : await fillDraft();
   signal.throwIfAborted();
-  if (modeError) {
+  if ('error' in activation) {
     const detail = mode.dryRun
-      ? `${modeError} ${filled ? `${existingDraft ? 'Existing' : 'Sample'} draft verified.` : 'Could not verify the draft.'}`
-      : filled ? modeError : `${modeError} Check the draft and paste the query if needed.`;
+      ? `${activation.error} ${filled ? `${existingDraft ? 'Existing' : 'Sample'} draft verified.` : 'Could not verify the draft.'}`
+      : filled ? activation.error : `${activation.error} Check the draft and paste the query if needed.`;
     return { ready: false, status: 'manual_required', detail };
   }
   if (!composer || !filled) return draftError();
   composer.element.focus();
   if (adapter.submitStrategy === 'button') await waitFor(() => findElementMatch(selectors.submitButton), 12000, signal);
   signal.throwIfAborted();
-  if (!(await confirmResearchMode(adapter, signal, record))) {
-    record({ stage: 'modeConfirmed', outcome: 'cleared' });
-    return { ready: false, status: 'manual_required', detail: 'Deep research mode was cleared during setup. Select it before sending.' };
+  const researchModeReady = grokExpert ? !!findElement(GROK_EXPERT_SELECTED) : await confirmResearchMode(adapter, signal, record);
+  if (grokExpert) record({ stage: 'expertModel', outcome: researchModeReady ? 'confirmed' : 'cleared' });
+  if (!researchModeReady) {
+    if (!grokExpert) record({ stage: 'modeConfirmed', outcome: 'cleared' });
+    return { ready: false, status: 'manual_required', detail: `${grokExpert ? 'Grok Expert' : 'Deep research'} mode changed during setup. Select it before sending.` };
   }
   composer = findElementMatch(selectors.composer);
   if (!composer || !draftMatches(composer.element, query)) {
     record({ stage: 'draft', outcome: composer ? 'changed' : 'unavailable' });
     return { ready: false, status: 'manual_required', detail: 'The draft changed during the research mode check.' };
   }
-  if (adapter.submitStrategy === 'enter') return { ready: true, composer: composer.element, existingDraft: !!existingDraft };
+  if (adapter.submitStrategy === 'enter') return { ready: true, composer: composer.element, existingDraft: !!existingDraft, researchMode: activation.mode };
   const verifiedSubmit = findElementMatch(selectors.submitButton);
   record({ stage: 'submitButton', outcome: verifiedSubmit ? 'found' : 'missing', selectorIndex: verifiedSubmit?.selectorIndex });
   if (!verifiedSubmit) {
     return { ready: false, status: 'manual_required', detail: mode.dryRun
       ? 'The Send control was unavailable.' : 'The send control was unavailable. Send the pre-filled query manually.' };
   }
-  return { ready: true, composer: composer.element, submit: verifiedSubmit.element, existingDraft: !!existingDraft };
+  return { ready: true, composer: composer.element, submit: verifiedSubmit.element, existingDraft: !!existingDraft, researchMode: activation.mode };
 }
 
 async function checkLaunch(adapter: ProviderAdapter, invalidated: AbortSignal, useExistingDraft?: boolean): Promise<LaunchCheckResult & { steps: LaunchStep[] }> {
@@ -473,7 +522,7 @@ async function checkLaunch(adapter: ProviderAdapter, invalidated: AbortSignal, u
     const result = await prepareLaunch(adapter, LAUNCH_CHECK_QUERY, signal, record, { dryRun: true, useExistingDraft });
     record({ stage: 'result', outcome: result.ready ? 'dry_run_ready' : 'blocked' });
     return { ready: result.ready, detail: result.ready
-      ? `Research mode and the ${result.existingDraft ? 'existing' : 'sample'} draft verified. Stopped before Send.` : result.detail, steps };
+      ? `${result.researchMode === 'grok-expert' ? 'Expert mode and the cited-search draft' : `Research mode and the ${result.existingDraft ? 'existing' : 'sample'} draft`} verified. Stopped before Send.` : result.detail, steps };
   } catch {
     record({ stage: 'result', outcome: signal.aborted ? 'timed_out' : 'failed' });
     return { ready: false, detail: signal.aborted ? 'The provider did not finish setup in time.' : 'The provider check could not finish setup.', steps };
@@ -487,7 +536,7 @@ async function automate(run: ActiveRun, record: RecordLaunchStep): Promise<void>
   if (run.status !== 'setting_mode') await report('awaiting_ready');
   const preparation = await prepareLaunch(adapter, run.submittedQuery, run.abort.signal, record, {
     dryRun: false,
-    async reportPhase(status) { if (run.status !== status) await report(status); },
+    async reportPhase(status, grokExpert) { if (run.status !== status) await report(status, undefined, undefined, undefined, grokExpert); },
   });
   assertCurrent(run);
   if (!preparation.ready) {

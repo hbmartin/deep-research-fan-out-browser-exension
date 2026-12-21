@@ -18,6 +18,7 @@ const providers = new Map([
   ['grok.com', 'grok'],
 ]);
 const sample = 'Compare two ways to reduce food waste at home.\nSummarize the evidence.';
+const citedSearch = '\nUse live web search to investigate the question, and search X where relevant. Follow the source constraints above, cross-check key claims, and cite the sources with links.';
 const query = 'Compare bicycle commuting times.\nUse two public data sources.';
 
 async function openFixtureBrowser(t) {
@@ -166,6 +167,15 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
   await useExistingDraft.uncheck();
 
   useScenario('unavailable');
+  const unavailableGrok = await dryRun('grok', 'Grok did not offer DeepSearch or a selectable Expert mode. Sample draft verified.');
+  assert.equal(unavailableGrok.state.draft, sample);
+  assert.ok(unavailableGrok.trace.some((event) => event.launch.stage === 'expertModel' && event.launch.outcome === 'missing'));
+
+  useScenario('expert-fallback');
+  const grokExpert = await dryRun('grok', 'Expert mode and the cited-search draft verified. Stopped before Send.');
+  assert.equal(grokExpert.state.draft, sample + citedSearch);
+  assert.ok(grokExpert.trace.some((event) => event.launch.stage === 'expertModel' && event.launch.outcome === 'confirmed'));
+
   await editor.fill(query);
   await panel.getByRole('button', { name: 'Run deep research', exact: true }).click();
   let snapshot = await diagnostics(panel);
@@ -185,10 +195,13 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
     assert.equal(state.paste, provider === 'chatgpt' ? 0 : 1, `${provider} ${JSON.stringify({ state, events })}`);
     if (provider === 'gemini' || provider === 'claude') {
       assert.deepEqual(state.sent, [{ text: query, mode: true }], provider);
+    } else if (provider === 'grok') {
+      assert.deepEqual(state.sent, [{ text: query + citedSearch, mode: true }]);
+      const runs = await panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs);
+      assert.equal(runs[0].providerRuns.grok.submittedQuery, query + citedSearch);
     } else {
       assert.deepEqual(state.sent, [], provider);
       assert.equal(state.draft, query, provider);
-      if (provider === 'grok') assert.equal(state.opens, 0, 'Ordinary model picker stays closed');
     }
   }
   assert.equal(providerTabs(browser).size, 4);

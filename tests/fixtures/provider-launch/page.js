@@ -81,7 +81,17 @@ if (provider === 'grok' && scenario === 'supported') {
 }
 el('model')?.addEventListener('click', () => {
   state.opens++;
-  el('menu').innerHTML = '<button role="menuitemcheckbox">Expert</button>';
+  el('model').setAttribute('aria-expanded', 'true');
+  el('menu').innerHTML = scenario === 'expert-fallback'
+    ? '<div id="expert" role="menuitemcheckbox" aria-checked="false" tabindex="-1">Expert</div>'
+    : '<div role="menuitemcheckbox" aria-checked="true">Fast</div>';
+  el('expert')?.addEventListener('click', () => {
+    state.mode = true;
+    el('model').textContent = 'Expert';
+    el('model').setAttribute('aria-label', 'Model: Expert');
+    el('model').setAttribute('aria-expanded', 'false');
+    el('menu').replaceChildren();
+  });
 });
 el('voice')?.addEventListener('click', () => state.voice++);
 function toggleTools() {

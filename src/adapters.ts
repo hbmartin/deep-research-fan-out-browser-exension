@@ -62,6 +62,10 @@ const streamingDuration = DURATION_PATTERN;
 const streamingActivity = String.raw`(?:(?:reading|searching|reviewing|analy[sz]ing|browsing|checking|visiting|summari[sz]ing|collecting|consulting)\s+(?:the\s+)?(?:web|sites?|sources?|pages?|results?|documents?))`;
 const streamingSuffix = String.raw`(?:\s*(?:…|\.{1,3})|\s+(?:[·•—-]\s*)?(?:\d+\s+sources?|${streamingDuration}|${streamingActivity}))?`;
 
+export const GROK_MODEL_PICKER: SelectorChain = [{ kind: 'css', value: 'button[aria-haspopup="menu"][aria-label^="Model: " i]' }];
+export const GROK_EXPERT_OPTION: SelectorChain = [{ kind: 'aria', role: 'menuitemcheckbox', name: 'Expert' }];
+export const GROK_EXPERT_SELECTED: SelectorChain = [{ kind: 'css', value: 'button[aria-label="Model: Expert" i][aria-expanded="false"]' }];
+
 export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
   chatgpt: {
     // Success markers verified in tests/fixtures/chatgpt-copy-feedback.json.
@@ -173,13 +177,12 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     },
   },
   grok: {
-    id: 'grok', label: 'Grok', version: 'grok@0.2.4', origin: 'https://grok.com', entryUrl: 'https://grok.com/',
+    id: 'grok', label: 'Grok', version: 'grok@0.2.5', origin: 'https://grok.com', entryUrl: 'https://grok.com/',
     entryPathPatterns: [/^\/$/],
     conversationPathPatterns: [/^\/c\/[^/]+$/],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
     progressResponsePattern: commonProgressResponse,
     quotaResponsePattern: commonQuotaResponse,
-    unavailableResearchMessage: 'Grok did not show a dedicated DeepSearch control. Open the tab to continue manually.',
     selectors: {
       composer: [
         { kind: 'css', value: '[contenteditable="true"][role="textbox"][aria-label="Message Grok" i]' },
@@ -192,6 +195,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
         { kind: 'aria', role: 'menuitem', name: /^(?:deep\s?search|deep research)\b/i },
       ],
       modeConfirmed: [
+        { kind: 'css', value: 'button[aria-label="Model: DeepSearch" i]' },
         { kind: 'css', value: 'button[aria-pressed="true"]:is([aria-label="DeepSearch" i], [aria-label="Deep Search" i], [aria-label="Deep Research" i])' },
         { kind: 'css', value: '[data-state="on"]:is([aria-label="DeepSearch" i], [aria-label="Deep Search" i], [aria-label="Deep Research" i])' },
         { kind: 'css', value: '[data-testid="deepsearch"][aria-pressed="true"], [data-testid="deep-search"][aria-pressed="true"]' },
