@@ -1,6 +1,6 @@
 import { ADAPTERS } from './adapters';
 import { db } from './db';
-import { INSERTION_METHODS, LAUNCH_OUTCOMES, LAUNCH_STAGES, type LaunchStep } from './launch-trace';
+import { INSERTION_METHODS, LAUNCH_OUTCOMES, LAUNCH_STAGES, MAX_LAUNCH_STEPS, type LaunchStep } from './launch-trace';
 import { PROVIDERS, type ProviderId, type ArtifactSaveDestination, type ArtifactSaveFallbackReason, type CaptureMethod } from './types';
 
 export const MAX_EVENTS = 200;
@@ -81,12 +81,13 @@ export async function traceLaunch(id: string, provider: ProviderId, dryRun: bool
   const adapter = ADAPTERS[provider];
   const at = Date.now();
   const entries: DiagnosticEvent[] = [];
-  for (const candidate of steps.slice(0, 24) as Partial<LaunchStep>[]) {
+  for (const candidate of steps.slice(-MAX_LAUNCH_STEPS) as Partial<LaunchStep>[]) {
     if (!candidate || !candidate.stage || !LAUNCH_STAGES.includes(candidate.stage)
       || !candidate.outcome || !LAUNCH_OUTCOMES.includes(candidate.outcome)) continue;
     const { stage, outcome, insertion, selectorIndex, elapsedMs } = candidate;
     const chain = stage === 'attachment' || stage === 'draft' || stage === 'modePrerequisite' || stage === 'expertModel' || stage === 'result'
-      ? undefined : adapter.selectors[stage];
+      ? undefined : stage === 'composer' ? [...adapter.selectors.composer, ...adapter.selectors.composerFallback ?? []]
+        : adapter.selectors[stage];
     const selector = typeof selectorIndex === 'number' && Number.isInteger(selectorIndex) ? chain?.[selectorIndex] : undefined;
     entries.push({
       at,

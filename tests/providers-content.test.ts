@@ -657,6 +657,7 @@ describe('provider content-script recovery', () => {
 
 describe('provider reliability regressions', () => {
   function setupPage() {
+    vi.stubGlobal('location', new URL('https://chatgpt.com/'));
     document.body.innerHTML = `<div id="prompt-textarea" contenteditable="true" role="textbox" style="position:fixed"></div><button data-testid="deep-research-pill" style="position:fixed"></button><button data-testid="send-button" style="position:fixed">Send</button>`;
     const composer = document.querySelector<HTMLElement>('#prompt-textarea')!;
     composer.addEventListener('paste', (event) => { composer.textContent = (event as ClipboardEvent).clipboardData!.getData('text/plain'); });
@@ -688,6 +689,7 @@ describe('provider reliability regressions', () => {
     expect(messages).toContainEqual(expect.objectContaining({ type: 'content:state', status: 'setting_mode' }));
   });
   it('latches manual setup synchronously while its report acknowledgement is delayed', async () => {
+    vi.stubGlobal('location', new URL('https://chatgpt.com/'));
     storedStatus = 'setting_mode';
     document.body.innerHTML = '<div id="prompt-textarea" contenteditable="true" role="textbox" style="position:fixed"></div>';
     const composer = document.querySelector<HTMLElement>('#prompt-textarea')!;

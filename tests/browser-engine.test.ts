@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { injectionTestHooks, injectQuery } from '../src/injection';
 import { cloneVisibleContent, findElement } from '../src/selectors';
 import { ADAPTERS, classifyProviderPage, conversationKeyFromUrl, conversationKeysMatch, normalizeConversationKey, providerFromUrl } from '../src/adapters';
@@ -194,9 +194,100 @@ describe('query injection', () => {
     document.body.replaceChildren(textarea);
     let inputs = 0;
     textarea.addEventListener('input', () => { inputs += 1; });
-    await expect(injectQuery(textarea, 'textarea', 'line one\nline two')).resolves.toBe(true);
+    await expect(injectQuery(textarea, 'line one\nline two')).resolves.toBe(true);
     expect(textarea.value).toBe('line one\nline two');
     expect(inputs).toBe(1);
+  });
+
+  describe('in a rich editor', () => {
+    const text = 'line one\n\nline three';
+    let editor: HTMLElement;
+    let commands: string[][];
+
+    beforeEach(() => {
+      editor = visible(document.createElement('div'));
+      editor.contentEditable = 'true';
+      editor.tabIndex = -1;
+      document.body.replaceChildren(editor);
+      commands = [];
+      // happy-dom has no editing commands.
+      Object.defineProperty(document, 'execCommand', { configurable: true, value: (name: string, _ui?: boolean, value = '') => {
+        commands.push(value ? [name, value] : [name]);
+        if (name === 'delete') setTimeout(() => { editor.textContent = ''; }, 50);
+        else editor.textContent += name === 'insertParagraph' ? '\n' : value;
+        return true;
+      } });
+    });
+    afterEach(() => {
+      Reflect.deleteProperty(document, 'execCommand');
+      vi.unstubAllGlobals();
+    });
+
+    function appendPastes(): () => string[] {
+      const pastes: string[] = [];
+      editor.addEventListener('paste', (event) => {
+        event.preventDefault();
+        pastes.push(event.clipboardData!.getData('text/plain'));
+        editor.textContent += pastes.at(-1)!;
+      });
+      return () => pastes;
+    }
+
+    it('clears a leftover draft before pasting into an editor that appends', async () => {
+      editor.textContent = 'Leftover draft. ';
+      const pastes = appendPastes();
+      await expect(injectQuery(editor, text)).resolves.toBe(true);
+      expect(editor.textContent).toBe(text);
+      expect(commands).toEqual([['delete']]);
+      expect(pastes()).toEqual([text]);
+    });
+
+    it('does not paste when a leftover draft cannot be cleared', async () => {
+      editor.textContent = 'Leftover draft. ';
+      Object.defineProperty(document, 'execCommand', { configurable: true, value: () => false });
+      const pastes = appendPastes();
+      await expect(injectQuery(editor, text)).resolves.toBe(false);
+      expect(pastes()).toEqual([]);
+      expect(editor.textContent).toBe('Leftover draft. ');
+    });
+
+    it('builds a paste that carries the text when the browser ignores clipboardData', async () => {
+      const NativeClipboardEvent = ClipboardEvent;
+      vi.stubGlobal('ClipboardEvent', class extends NativeClipboardEvent {
+        constructor(type: string, init: ClipboardEventInit & { dataType?: string; data?: string } = {}) {
+          const clipboardData = new DataTransfer();
+          if (init.dataType) clipboardData.setData(init.dataType, init.data ?? '');
+          super(type, { ...init, clipboardData });
+        }
+      });
+      const pastes = appendPastes();
+      await expect(injectQuery(editor, text)).resolves.toBe(true);
+      expect(pastes()).toEqual([text]);
+    });
+
+    it('skips the paste and inserts natively when no paste can carry the text', async () => {
+      const NativeClipboardEvent = ClipboardEvent;
+      vi.stubGlobal('ClipboardEvent', class extends NativeClipboardEvent {
+        constructor(type: string, init: ClipboardEventInit = {}) { super(type, { ...init, clipboardData: new DataTransfer() }); }
+      });
+      const pastes = appendPastes();
+      await expect(injectQuery(editor, text)).resolves.toBe(true);
+      expect(pastes()).toEqual([]);
+      expect(commands).toEqual([['insertText', text]]);
+    });
+
+    it('inserts each line with its own command where line breaks need one', async () => {
+      await expect(injectQuery(editor, text, undefined, { strategy: 'native-first', splitLines: true })).resolves.toBe(true);
+      expect(commands).toEqual([['insertText', 'line one'], ['insertParagraph'], ['insertParagraph'], ['insertText', 'line three']]);
+    });
+
+    it('accepts an editor whose focus moves to one of its children', async () => {
+      const child = document.createElement('p');
+      child.tabIndex = -1;
+      editor.append(child);
+      editor.addEventListener('focus', () => child.focus());
+      await expect(injectQuery(editor, text, undefined, { strategy: 'native-first' })).resolves.toBe(true);
+    });
   });
 
   it('accepts browser-expanded line breaks while preserving line boundaries', () => {
