@@ -2796,8 +2796,9 @@ describe('coordinator run guards', () => {
     await coordinatorTestHooks.registerCopyCurrentContextMenu();
     expect(browser.contextMenus.create).toHaveBeenCalledWith(expect.objectContaining({
       id: 'copy-current-research-response',
-      contexts: ['page'],
-      documentUrlPatterns: expect.arrayContaining(['https://gemini.google.com/*']),
+      contexts: ['page', 'frame'],
+      documentUrlPatterns: expect.arrayContaining(['https://gemini.google.com/*',
+        'https://connector-id-dfbccc248e43b6fe7d187129e21b5ec8.web-sandbox.oaiusercontent.com/*']),
     }));
 
     await coordinatorTestHooks.handleCopyCurrentContextMenu(
@@ -4053,6 +4054,25 @@ describe('front tab turns', () => {
     expect(started()).toEqual([704, 705]);
     expect(activations).toEqual([704, userTab, 705, userTab]);
     vi.useRealTimers();
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+
+  it('leaves a page that never arrives until it loads', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 710, 'opening') });
+    await putRun(stored);
+    tabsGet.mockResolvedValue({ id: 710, status: 'loading', url: '' } as Browser.tabs.Tab);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const launch = coordinatorTestHooks.launchInForeground(stored, 'chatgpt');
+    await vi.waitFor(() => expect(tabsGet).toHaveBeenCalled());
+    await vi.advanceTimersByTimeAsync(9_000);
+    vi.useRealTimers();
+    await launch;
+    expect(platform.sendTabEvent).not.toHaveBeenCalled();
+    expect(activations).toEqual([710, userTab]);
+
+    tabsGet.mockResolvedValue({ id: 710, status: 'complete', url: ADAPTERS.chatgpt.entryUrl } as Browser.tabs.Tab);
+    await hello(710, 'chatgpt');
+    await vi.waitFor(() => expect(started()).toEqual([710]));
     await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
   });
 

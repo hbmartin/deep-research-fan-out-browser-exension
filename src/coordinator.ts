@@ -1,7 +1,7 @@
 import { ADAPTERS, classifyProviderPage, conversationKeysMatch, isProviderUrl, normalizeConversationKey, providerFromUrl, type ProviderPageIdentity } from './adapters';
 import { buildArtifact, buildCurrentResponseCopy } from './artifacts';
 import { reconcileCitations, tokenContainment, tokenSimilarity } from './citations';
-import { isChatGptPlanUrl } from './chatgpt-plan';
+import { CHATGPT_PLAN_MATCH, isChatGptPlanUrl } from './chatgpt-plan';
 import { db, queueFailure, acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, CaptureJobReviewRequiredError, captureId, captureJobIsEligible, clearCaptureRecovery, commitCaptureJob, deleteJob, discardBlockedCaptureJob, getCapture, getJob, getRedirect, getRun, inspectCaptureJob, inspectCaptureRecovery, isUsableCaptureJobReport, listPausedCaptureJobIds, listRuns, MAX_CAPTURE_ATTEMPTS, nextCaptureJob, normalizeCaptureRecovery, orphanCaptureJob, ORPHAN_JOB_RETENTION_MS, pruneExpiredRedirects, putJob, putRedirect, putRun, scheduleCaptureRecovery, type CaptureJobCursor, type CaptureRecoveryInspection, type CaptureRecoveryNormalization } from './db';
 import { NAVIGATION_DEFERRAL_MS } from './durations';
 import { grokExpertQuery, LAUNCH_CHECK_TIMEOUT_MS, MAX_LAUNCH_STEPS, MODEL_RESTORE_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep } from './launch-trace';
@@ -396,8 +396,11 @@ async function launchInForeground(run: Run, provider: ProviderId): Promise<void>
       const pending = current?.providerRuns[provider];
       if (!current || !pending || !isSetupProviderStatus(pending.status)) return;
       await withTabInFront(pending.tabId, run.windowId, () => withTimeout((async () => {
-        await waitForProviderPage(pending.tabId, provider);
-        await startContent(current, provider, false, true);
+        const { url } = await waitForProviderPage(pending.tabId, provider);
+        if (isProviderUrl(url, provider)) await startContent(current, provider, false, true);
+        // Setup is requested again when the page loads, so do not hold the front tab for it.
+        else await traceLaunch(run.id, provider, false, [{ stage: 'attachment',
+          outcome: isProviderAuthenticationUrl(url, provider) ? 'login_required' : 'unavailable' }]);
       })(), FOREGROUND_LAUNCH_TIMEOUT_MS, 'Provider setup kept the front tab for too long.'));
     });
   } catch (error) {
@@ -784,10 +787,11 @@ async function downloadCurrentResponse(tabId: number, provider: ProviderId, expe
 
 async function registerCopyCurrentContextMenu(): Promise<void> {
   const registration = contextMenuRegistrationTail.catch(() => undefined).then(async () => {
-    const documentUrlPatterns = Object.values(ADAPTERS).map((adapter) => `${adapter.origin}/*`);
+    // ChatGPT shows its report in a frame on another origin.
+    const documentUrlPatterns = [...Object.values(ADAPTERS).map((adapter) => `${adapter.origin}/*`), CHATGPT_PLAN_MATCH];
     for (const [id, title] of [[COPY_CURRENT_MENU_ID, 'Copy current response'], [DOWNLOAD_CURRENT_MENU_ID, 'Download current Markdown']] as const) {
       await browser.contextMenus.remove(id).catch(() => undefined);
-      browser.contextMenus.create({ id, title, contexts: ['page'], documentUrlPatterns });
+      browser.contextMenus.create({ id, title, contexts: ['page', 'frame'], documentUrlPatterns });
     }
   });
   contextMenuRegistrationTail = registration;
