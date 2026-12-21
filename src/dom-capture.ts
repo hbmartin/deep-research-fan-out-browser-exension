@@ -45,6 +45,19 @@ export function domCitationInventory(root: HTMLElement, adapter: ProviderAdapter
   });
 }
 
+export function sourceLinkInventory(root: HTMLElement, selector = 'a[href^="http"]'): DomCitation[] {
+  return Array.from(root.querySelectorAll<HTMLAnchorElement>(selector)).filter((anchor) => (
+    /^https?:\/\//i.test(anchor.href) && !isEffectivelyHidden(anchor, { extractionRoot: root })
+  )).map((anchor, domOrder) => ({
+    url: anchor.href,
+    title: normalizeVisibleText(anchor.querySelector('[data-test-id="title"], [data-testid="title"]')?.textContent
+      || anchor.getAttribute('aria-label') || anchor.innerText || anchor.textContent || '') || undefined,
+    domOrder,
+    contextBefore: '',
+    contextAfter: '',
+  }));
+}
+
 export function mergeCitationInventories(before: DomCitation[], after: DomCitation[]): DomCitation[] {
   if (!after.length) return before.map((citation, domOrder) => ({ ...citation, domOrder }));
   const occurrenceKey = (citation: DomCitation) => normalizeUrl(citation.url);
@@ -176,6 +189,19 @@ export function createResponseSnapshot(root: HTMLElement): ResponseSnapshot {
 
 export function contentToMarkdown(content: HTMLElement): string {
   const turndown = new TurndownService({ headingStyle: 'atx', bulletListMarker: '-', codeBlockStyle: 'fenced' });
+  turndown.addRule('markdownTable', {
+    filter: 'table',
+    replacement: (_, node) => {
+      const table = node as HTMLTableElement;
+      const rows = Array.from(table.rows, (row) => Array.from(row.cells, (cell) => (
+        turndown.turndown(cell.innerHTML).replace(/\s*\n\s*/g, ' ').replace(/\|/g, '\\|')
+      )));
+      const columns = Math.max(0, ...rows.map((row) => row.length));
+      if (!columns) return '';
+      rows.splice(1, 0, Array.from({ length: columns }, () => '---'));
+      return `\n\n${rows.map((row) => `| ${Array.from({ length: columns }, (_, index) => row[index] ?? '').join(' | ')} |`).join('\n')}\n\n`;
+    },
+  });
   turndown.addRule('removeUnsafe', { filter: ['form', 'input', 'textarea'], replacement: () => '' });
   return turndown.turndown(content).trim();
 }

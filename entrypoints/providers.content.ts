@@ -1,14 +1,14 @@
 import { ADAPTERS, classifyProviderPage, conversationKeysMatch, GROK_EXPERT_OPTION, GROK_EXPERT_SELECTED, GROK_MODEL_PICKER, GROK_STOP_CONTROL, normalizeConversationKey, providerFromLocation, type ProviderAdapter, type ProviderPageIdentity, type SelectorChain } from '@/src/adapters';
 import { tokenContainment } from '@/src/citations';
 import { isChatGptPlanUrl } from '@/src/chatgpt-plan';
-import { contentToMarkdown, createFinalResponseBaseline, createResponseSnapshot, domCitationCount, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, normalizeActivityText, responseFingerprint, shouldOpenSourceToggle, sourceToggleState, type FinalResponseBaseline, type ResponseSnapshot, type StableResponseCandidate } from '@/src/dom-capture';
+import { contentToMarkdown, createFinalResponseBaseline, createResponseSnapshot, domCitationCount, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, normalizeActivityText, responseFingerprint, shouldOpenSourceToggle, sourceLinkInventory, sourceToggleState, type FinalResponseBaseline, type ResponseSnapshot, type StableResponseCandidate } from '@/src/dom-capture';
 import { ContentMessageError, sendContentMessage } from '@/src/content-messaging';
 import { PROGRESS_TRAILING_DURATION } from '@/src/durations';
 import { currentText, draftMatches, hasOtherDraft, injectQuery, submitWithEnter } from '@/src/injection';
 import { collectLaunchSteps, grokExpertQuery, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchResearchMode, type LaunchStep, type RecordLaunchStep } from '@/src/launch-trace';
 import type { BackgroundEvent, ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot } from '@/src/messages';
 import { findAll, findElement, findElementMatch, isEffectivelyHidden } from '@/src/selectors';
-import { captureGrokResearchTrail } from '@/src/sources';
+import { captureGrokResearchTrail, captureGrokResponseSources } from '@/src/sources';
 import { isSetupProviderStatus } from '@/src/state';
 import { isTerminalProviderStatus, type ProviderRunStatus, type RunId } from '@/src/types';
 import { ProviderReporter } from '@/src/provider-reporting';
@@ -670,22 +670,30 @@ async function currentResponseSnapshot(
       throw new Error('The provider tab could not verify the expected entry-page run.');
     }
   }
+  const identity = { provider: adapter.id, activeRunId: active?.id, conversationKey: currentConversationKey };
+  if (adapter.id === 'chatgpt') {
+    const frames = chatGptPlanFrames();
+    if (frames.length > 1) throw new Error('Close duplicate ChatGPT research viewers before exporting.');
+    if (frames[0]) return { ...identity, pageUrl: location.href, domMarkdown: '', domCitations: [], reportFrameUrl: frames[0].src };
+  }
   const root = candidateResponseRoots(adapter).at(-1);
   if (!root) throw new Error(`No ${adapter.label} response is available to copy.`);
-  const report = adapter.id === 'claude' ? await claudeArtifactReport(root, AbortSignal.timeout(6000)) : root;
+  const signal = AbortSignal.timeout(6500);
+  const report = adapter.id === 'claude' ? await claudeArtifactReport(root, signal)
+    : adapter.id === 'gemini' ? await geminiArtifactReport(root, signal) : root;
+  const reportSnapshot = createResponseSnapshot(report);
+  const additionalSources = adapter.id === 'gemini' && report !== root ? await geminiReportSources(report, signal)
+    : adapter.id === 'grok' ? await captureGrokResponseSources(grokSourcesControl(root), signal) ?? [] : [];
   if (currentConversationKey && !conversationKeysMatch(currentConversationKey, normalizeConversationKey(location.href, adapter.id), adapter.id)) {
     throw new Error('The provider tab moved to a different conversation while opening its report.');
   }
-  const snapshot = createResponseSnapshot(report);
-  const domMarkdown = contentToMarkdown(snapshot.content);
-  if (!snapshot.text || !domMarkdown) throw new Error(`The current ${adapter.label} response is empty.`);
+  const domMarkdown = contentToMarkdown(reportSnapshot.content);
+  if (!reportSnapshot.text || !domMarkdown) throw new Error(`The current ${adapter.label} response is empty.`);
   return {
-    provider: adapter.id,
+    ...identity,
     pageUrl: location.href,
-    activeRunId: active?.id,
-    conversationKey: currentConversationKey,
     domMarkdown,
-    domCitations: domCitationInventory(report, adapter, snapshot),
+    domCitations: mergeCitationInventories(additionalSources, domCitationInventory(report, adapter, reportSnapshot)),
   };
 }
 
@@ -757,8 +765,65 @@ function isGrokReportComplete(root?: HTMLElement | null): boolean {
     && footer.querySelector('[role="toolbar"][aria-label="Response actions" i] button[aria-label="Copy response" i]:not(:disabled):not([aria-disabled="true" i])'));
 }
 
+function grokSourcesControl(root: HTMLElement): HTMLElement | null {
+  return root.matches('[data-testid="assistant-message"]') && root.parentElement?.matches('[id^="response-"]')
+    && root.nextElementSibling?.matches('[data-testid="response-footer-actions"]')
+    ? root.nextElementSibling.querySelector<HTMLElement>('[data-testid="conversation-response-sources"]') : null;
+}
+
+function geminiCompletedCard(root?: HTMLElement | null): HTMLElement | null {
+  return root?.querySelector<HTMLElement>('immersive-entry-chip gem-processing-card.completed') ?? null;
+}
+
+async function geminiArtifactReport(root: HTMLElement, signal: AbortSignal): Promise<HTMLElement> {
+  const card = geminiCompletedCard(root);
+  if (!card) return root;
+  const title = normalizeActivityText(card.querySelector('.card-title')?.textContent ?? '');
+  if (!title) throw new Error('Gemini’s completed research card has no title.');
+  const body = () => {
+    const panels = [...document.querySelectorAll<HTMLElement>('deep-research-immersive-panel')].filter((panel) => (
+      !isEffectivelyHidden(panel) && [...panel.querySelectorAll('h2, [role="heading"][aria-level="2"]')]
+        .some((heading) => !heading.closest('#extended-response-markdown-content') && normalizeActivityText(heading.textContent ?? '') === title)
+    ));
+    if (panels.length !== 1) return null;
+    const report = panels[0]!.querySelector<HTMLElement>('#extended-response-markdown-content[aria-busy="false"]');
+    return report?.querySelector('h1, h2, p') ? report : null;
+  };
+  const existing = body();
+  if (existing) return existing;
+  signal.throwIfAborted();
+  card.click();
+  const opened = await waitFor(body, 5000, signal);
+  signal.throwIfAborted();
+  if (!opened) throw new Error('Gemini’s completed research report did not open.');
+  return opened;
+}
+
+async function geminiReportSources(report: HTMLElement, signal: AbortSignal) {
+  const panel = report.closest<HTMLElement>('deep-research-immersive-panel');
+  const lists = panel?.querySelector('deep-research-source-lists');
+  if (!lists) return [];
+  const read = () => {
+    const sources = lists.querySelector<HTMLElement>('.used-sources');
+    return sources && sourceLinkInventory(sources, 'a[href^="http"]');
+  };
+  const existing = read();
+  if (existing?.length) return existing;
+  const toggle = lists.querySelector<HTMLElement>('[data-test-id="used-sources-button"] button[aria-expanded="false"]');
+  toggle?.click();
+  try {
+    return await waitFor(() => {
+      const sources = read();
+      return sources?.length ? sources : null;
+    }, 1000, signal) ?? [];
+  } finally {
+    if (toggle?.isConnected && toggle.getAttribute('aria-expanded') === 'true') toggle.click();
+  }
+}
+
 function findStreamingIndicator(adapter: ProviderAdapter, root?: HTMLElement | null): HTMLElement | null {
   if (adapter.id === 'claude' && isClaudeReportComplete(root)) return null;
+  if (adapter.id === 'gemini' && geminiCompletedCard(root)) return null;
   if (adapter.id === 'grok') {
     const busy = findElement([{ kind: 'css', value: '[data-testid="chat-transcript-scroller"][aria-busy="true"]' }]);
     if (busy || isGrokReportComplete(root)) return findElement(GROK_STOP_CONTROL) ?? busy;
@@ -903,19 +968,22 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
           || !conversationKeysMatch(capturingRun.conversationKey, pageIdentity.key, capturingRun.adapter.id)))) {
       throw new Error('Cannot capture an unverified or different provider conversation.');
     }
-    const reportRoot = capturingRun.adapter.id === 'claude' ? await claudeArtifactReport(root, capturingRun.abort.signal) : root;
+    const { id: provider } = capturingRun.adapter;
+    const reportRoot = provider === 'claude' ? await claudeArtifactReport(root, capturingRun.abort.signal)
+      : provider === 'gemini' ? await geminiArtifactReport(root, capturingRun.abort.signal) : root;
     assertCurrent(capturingRun);
     if (pageIdentity.kind === 'conversation' && !conversationKeysMatch(pageIdentity.key,
       normalizeConversationKey(location.href, capturingRun.adapter.id), capturingRun.adapter.id)) {
       throw new Error('The provider conversation changed while opening its report.');
     }
     const initialSnapshot = createResponseSnapshot(reportRoot);
-    const before = domCitationInventory(reportRoot, capturingRun.adapter, initialSnapshot);
+    const before = mergeCitationInventories(provider === 'gemini' && reportRoot !== root ? await geminiReportSources(reportRoot, capturingRun.abort.signal) : [],
+      domCitationInventory(reportRoot, capturingRun.adapter, initialSnapshot));
     const title = initialSnapshot.content.querySelector('h1, h2, h3')?.textContent?.trim();
     await capturingRun.reporter.idle();
     assertCurrent(capturingRun);
     let toggle: HTMLElement | null = null;
-    const sourceSelectors = capturingRun.adapter.selectors.sourcesPanelToggle;
+    const sourceSelectors = reportRoot === root ? capturingRun.adapter.selectors.sourcesPanelToggle : undefined;
     if (root.isConnected && sourceSelectors) {
       const refreshedRoots = completedResponseRoots(capturingRun.adapter);
       const refreshedControls = new ResponseControlIndex(refreshedRoots, { rootsAreNormalized: true });
@@ -927,7 +995,9 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
       }
     }
     let after = before;
-    const researchTrail = capturingRun.adapter.id === 'grok'
+    const grokSources = provider === 'grok' ? await captureGrokResponseSources(grokSourcesControl(root), capturingRun.abort.signal) : undefined;
+    if (grokSources?.length) after = mergeCitationInventories(grokSources, before);
+    const researchTrail = provider === 'grok' && !grokSources?.length
       ? await captureGrokResearchTrail(document, toggle, 5000, capturingRun.abort.signal)
       : undefined;
     if (capturingRun.adapter.id !== 'grok' && toggle && shouldOpenSourceToggle(toggle)) {
@@ -966,7 +1036,7 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
         researchTrail,
         title,
         copyControlObserved,
-        ...(reportRoot === root ? {} : { domOnly: true }),
+        ...(reportRoot === root && !grokSources?.length ? {} : { domOnly: true }),
       });
       applyProviderState(capturingRun, response?.providerState ?? {
         status: 'capturing',
@@ -1056,6 +1126,7 @@ function inspectPage(): void {
   const latestResponse = candidateRoots.at(-1) ?? null;
   const latestFinalResponse = latestResponse && finalRoots.includes(latestResponse) ? latestResponse : null;
   let plan = adapter.selectors.planApproval ? findAll(adapter.selectors.planApproval).at(-1) ?? null : null;
+  if (adapter.id === 'gemini' && geminiCompletedCard(latestResponse)) plan = null;
   const streaming = findStreamingIndicator(adapter, latestResponse);
   let latestSnapshot: ResponseSnapshot | undefined;
   const getLatestSnapshot = () => {
@@ -1244,7 +1315,8 @@ function inspectPage(): void {
   }
   // Copy-backed short responses are deliberately considered only after plan,
   // clarification, quota, progress, and streaming classifiers have all failed.
-  const completion = evaluateStableResponse(root, Boolean(copy), active.completionCandidate, now, active.completionDebounceMs, responseSnapshot);
+  const providerReportReady = adapter.id === 'gemini' && Boolean(geminiCompletedCard(root));
+  const completion = evaluateStableResponse(root, Boolean(copy) || providerReportReady, active.completionCandidate, now, active.completionDebounceMs, responseSnapshot);
   active.completionCandidate = completion.candidate;
   if (researchTimeoutDue && !completion.ready) {
     active.timeoutGraceUntil ??= now + (copy ? active.completionDebounceMs : Math.max(30_000, active.completionDebounceMs * 3));
@@ -1370,6 +1442,7 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
   const plan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
   const setup = isSetupProviderStatus(event.status);
   const providerReportObserved = adapter.id === 'claude' ? isClaudeReportComplete(latestExistingResponse)
+    : adapter.id === 'gemini' ? Boolean(geminiCompletedCard(latestExistingResponse))
     : adapter.id === 'grok' && isGrokReportComplete(latestExistingResponse);
   const resumedSubmissionConfirmed = !setup && event.status === 'submitting'
     && (Boolean(streaming) || Boolean(plan) || providerReportObserved);
@@ -1436,7 +1509,7 @@ export default defineContentScript({
     const provider = providerFromLocation(location);
     if (!provider) return;
     const invalidated = new AbortController();
-    const listener = async (message: BackgroundEvent) => {
+    const handleMessage = async (message: BackgroundEvent) => {
       if (message.type === 'content:ping' && message.provider === provider) return { ok: true };
       if (message.type === 'content:check-launch' && message.provider === provider) {
         return checkLaunch(ADAPTERS[provider], invalidated.signal, message.useExistingDraft);
@@ -1488,6 +1561,9 @@ export default defineContentScript({
       }
       return undefined;
     };
+    // The research frame answers this request. An async listener in the top
+    // document would otherwise race it with an empty response.
+    const listener = (message: BackgroundEvent) => message.type === 'chatgpt:read-plan-report' ? undefined : handleMessage(message);
     browser.runtime.onMessage.addListener(listener);
     ctx?.onInvalidated(() => {
       invalidated.abort();

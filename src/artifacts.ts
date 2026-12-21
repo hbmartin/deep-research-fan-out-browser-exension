@@ -100,7 +100,7 @@ function researchTrailMarkdown(capture: Capture, options: ArtifactOptions): stri
 }
 
 export function formatReferences(citations: readonly Citation[]): string {
-  return citations.map((citation) => `[${citation.index}] ${citation.title ? `${citation.title} — ` : ''}${citation.url}${citation.placement === 'unplaced' ? ' <!-- unplaced -->' : ''}`).join('\n');
+  return citations.map((citation) => `${citation.index}. ${citation.title ? `${markdownText(citation.title)} — ` : ''}<${citation.url}>${citation.placement === 'unplaced' ? ' <!-- unplaced -->' : ''}`).join('\n');
 }
 
 export function buildCurrentResponseCopy(markdown: string, citations: readonly Citation[]): string {

@@ -1,4 +1,5 @@
 import { normalizeUrl } from './citations';
+import { sourceLinkInventory } from './dom-capture';
 import { isEffectivelyHidden } from './selectors';
 import type {
   CapturedResearchTrail,
@@ -161,6 +162,26 @@ async function waitFor<T>(read: () => T | undefined, deadline: number, signal?: 
     value = read();
   }
   return value;
+}
+
+export async function captureGrokResponseSources(toggle: HTMLElement | null, signal?: AbortSignal) {
+  if (!toggle?.matches('[data-testid="conversation-response-sources"][aria-haspopup="dialog"]')) return;
+  signal?.throwIfAborted();
+  const wasOpen = toggle.getAttribute('aria-expanded') === 'true';
+  if (!wasOpen) toggle.click();
+  try {
+    const sources = await waitFor(() => {
+      const id = toggle.getAttribute('aria-controls');
+      const panel = id ? toggle.ownerDocument.getElementById(id) : null;
+      if (!panel?.matches('[role="dialog"]') || isEffectivelyHidden(panel)) return;
+      const links = sourceLinkInventory(panel);
+      return links.length ? links : undefined;
+    }, Date.now() + 3200, signal);
+    if (!sources) throw new Error('Grok’s source links did not load.');
+    return sources;
+  } finally {
+    if (!wasOpen && toggle.isConnected && toggle.getAttribute('aria-expanded') === 'true') toggle.click();
+  }
 }
 
 export async function captureGrokResearchTrail(

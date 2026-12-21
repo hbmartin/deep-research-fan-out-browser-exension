@@ -70,7 +70,7 @@ describe('side-panel rendering', () => {
 
     const copyCurrent = Array.from(document.querySelectorAll('button')).find((node) => node.textContent === 'Copy current');
     expect(copyCurrent).toBeInstanceOf(HTMLButtonElement);
-    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'End provider']);
+    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'Download current', 'End provider']);
     copyCurrent!.click();
     await vi.waitFor(() => expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
       type: 'provider:copy-current', runId: 'run', provider: 'chatgpt',
@@ -118,7 +118,7 @@ describe('side-panel rendering', () => {
     } }] });
     const retryReport = Array.from(document.querySelectorAll('button')).find((node) => node.textContent === 'Retry report');
     expect(retryReport).toBeInstanceOf(HTMLButtonElement);
-    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'Retry report']);
+    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'Download current', 'Retry report']);
     retryReport!.click();
     await vi.waitFor(() => expect(browser.runtime.sendMessage).toHaveBeenCalledWith({
       type: 'provider:retry-capture', runId: 'run', provider: 'chatgpt',
@@ -131,7 +131,7 @@ describe('side-panel rendering', () => {
         captureReviewPending: true, captureRecoveryInProgress: true,
       },
     } }] });
-    expect(providerActionLabels()).toEqual(['Open', 'Copy current']);
+    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'Download current']);
     expect(document.querySelector('.warning')?.textContent).toBe('Retrying the retained report…');
 
     runtimeListener?.({ type: 'runs:changed', runs: [{ ...completed, providerRuns: {
@@ -140,7 +140,7 @@ describe('side-panel rendering', () => {
         captureId: undefined, saveReceipt: undefined,
       },
     } }] });
-    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'End provider']);
+    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'Download current', 'End provider']);
 
     runtimeListener?.({ type: 'runs:changed', runs: [{ ...completed, providerRuns: {
       chatgpt: {
@@ -148,7 +148,7 @@ describe('side-panel rendering', () => {
         saveReceipt: undefined, captureRecoveryPending: undefined,
       },
     } }] });
-    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'Save again']);
+    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'Download current', 'Save again']);
 
     const reviewRun: Run = { ...completed, providerRuns: {
       chatgpt: {
@@ -177,7 +177,7 @@ describe('side-panel rendering', () => {
         ...reviewRun.providerRuns.chatgpt!, captureRecoveryPending: undefined, captureReviewPending: undefined,
       },
     } }] });
-    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'Save again']);
+    expect(providerActionLabels()).toEqual(['Open', 'Copy current', 'Download current', 'Save again']);
 
     const showFile = (state: 'saving' | 'uncertain' | 'dismissed' | 'confirmed') => {
       runtimeListener?.({ type: 'runs:changed', runs: [{ ...completed, providerRuns: {

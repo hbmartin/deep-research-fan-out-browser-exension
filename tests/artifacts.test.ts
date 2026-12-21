@@ -41,12 +41,12 @@ describe('Markdown artifacts', () => {
     expect(artifact).toContain('query: "Query"');
     expect(artifact).toContain('duration_seconds: 4');
     expect(artifact).toContain('## References');
-    expect(artifact).toContain('[1] Example — https://example.com');
+    expect(artifact).toContain('1. Example — <https://example.com>');
   });
 
   it('copies only the normalized current body and non-empty references', () => {
     const current = buildCurrentResponseCopy('Current report [1].', capture.citations);
-    expect(current).toBe('Current report [1].\n\n## References\n\n[1] Example — https://example.com\n');
+    expect(current).toBe('Current report [1].\n\n## References\n\n1. Example — <https://example.com>\n');
     expect(buildCurrentResponseCopy('Current report.', [])).toBe('Current report.\n');
     expect(current).not.toContain('run_id:');
   });
