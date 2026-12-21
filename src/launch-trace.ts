@@ -1,5 +1,5 @@
 export const LAUNCH_CHECK_QUERY = 'Compare two ways to reduce food waste at home.\nSummarize the evidence.';
-export const LAUNCH_CHECK_TIMEOUT_MS = 20_000;
+export const LAUNCH_CHECK_TIMEOUT_MS = 35_000;
 
 export const LAUNCH_STAGES = [
   'attachment', 'composer', 'modeEntry', 'modePrerequisite', 'modeSubmenu', 'modeOption', 'modeConfirmed', 'draft', 'submitButton', 'result',

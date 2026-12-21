@@ -36,6 +36,8 @@ let reconcileWorkerRunning = false;
 let lastNonRunInteractionAt = 0;
 const knownRunTabIds = new Set<number>();
 const expectedTabActivations = new Map<number, number>();
+const foregroundLaunchTails = new Map<string, Promise<void>>();
+const foregroundLaunches = new Set<string>();
 const runMutationTails = new Map<string, Promise<void>>();
 const captureMutationTails = new Map<string, Promise<void>>();
 const saves = createSaveQueue(withRunLock, broadcastRuns);
@@ -230,6 +232,22 @@ async function activateTabInternally(tabId: number): Promise<void> {
   await browser.tabs.update(tabId, { active: true });
 }
 
+async function withForegroundLaunch<T>(tabId: number, windowId: number, operation: () => Promise<T>): Promise<T> {
+  return serializeByKey(foregroundLaunchTails, String(windowId), async () => {
+    const [previous] = await browser.tabs.query({ active: true, windowId });
+    if (previous?.id === tabId) return operation();
+    await activateTabInternally(tabId);
+    try {
+      return await operation();
+    } finally {
+      if (previous?.id !== undefined) {
+        const [current] = await browser.tabs.query({ active: true, windowId }).catch(() => []);
+        if (current?.id === tabId) await activateTabInternally(previous.id).catch(() => undefined);
+      }
+    }
+  });
+}
+
 function markExpectedTabActivation(tabId: number, now = Date.now()): number {
   const expiresAt = now + 2000;
   expectedTabActivations.set(tabId, expiresAt);
@@ -296,13 +314,14 @@ async function ensureContentReceiver(tabId: number, provider: ProviderId): Promi
   }
 }
 
-async function startContent(run: Run, provider: ProviderId, resumeOnly = false): Promise<void> {
+async function startContent(run: Run, provider: ProviderId, resumeOnly = false, awaitLaunch = false): Promise<void> {
   const providerRun = run.providerRuns[provider];
   if (!providerRun || isTerminalProviderStatus(providerRun.status)
     || providerRun.captureReviewPending || providerRun.captureRecoveryInProgress) return;
+  const id = captureId(run.id, provider);
+  if (!awaitLaunch && foregroundLaunches.has(id)) return;
   try {
     const settings = await loadSettings();
-    const id = captureId(run.id, provider);
     const captureAccepted = Boolean(await getJob(id) || await getCapture(id));
     const event = {
       type: 'content:start',
@@ -313,6 +332,7 @@ async function startContent(run: Run, provider: ProviderId, resumeOnly = false):
       geminiAutoApprove: settings.geminiAutoApprove,
       completionDebounceMs: settings.providers[provider].completionDebounceMs,
       resumeOnly,
+      ...(awaitLaunch ? { awaitLaunch: true } : {}),
       status: providerRun.status,
       submittedAt: providerRun.submittedAt,
       researchTimedOutAt: providerRun.researchTimedOutAt,
@@ -329,16 +349,33 @@ async function startContent(run: Run, provider: ProviderId, resumeOnly = false):
   }
 }
 
-async function runLaunchCheck(provider: ProviderId): Promise<LaunchCheckResult & { checkId: string; tabId?: number }> {
+async function startForegroundProviders(run: Run, providers: ProviderId[]): Promise<void> {
+  // A background editor can retain visible text while its Send control is suspended.
+  for (const provider of providers) {
+    const id = captureId(run.id, provider);
+    try {
+      const current = await getRun(run.id);
+      const pending = current?.providerRuns[provider];
+      if (!current || !pending || !isSetupProviderStatus(pending.status)) continue;
+      await withForegroundLaunch(pending.tabId, run.windowId, () => startContent(current, provider, false, true));
+    } catch (error) {
+      trace('request.failure', { runId: run.id, provider }, error);
+    } finally {
+      foregroundLaunches.delete(id);
+    }
+  }
+}
+
+async function runLaunchCheck(provider: ProviderId, useExistingDraft: boolean): Promise<LaunchCheckResult & { checkId: string; tabId?: number }> {
   if (!PROVIDERS.includes(provider)) throw new Error('Choose a supported provider.');
   const checkId = crypto.randomUUID();
   let tabId: number | undefined;
   const steps: LaunchStep[] = [];
   let result: LaunchCheckResult;
   try {
-    const tab = await browser.tabs.create({ url: ADAPTERS[provider].entryUrl, active: false });
-    tabId = tab.id;
-    if (tabId === undefined) throw new Error('Provider tab could not be opened.');
+    const { id: testTabId, windowId } = await browser.tabs.create({ url: ADAPTERS[provider].entryUrl, active: false });
+    if (testTabId === undefined || windowId === undefined) throw new Error('Provider tab could not be opened.');
+    tabId = testTabId;
     const deadline = Date.now() + 8_000;
     let current = await browser.tabs.get(tabId);
     while (current.status !== 'complete' && Date.now() < deadline) {
@@ -354,10 +391,10 @@ async function runLaunchCheck(provider: ProviderId): Promise<LaunchCheckResult &
     } else {
       await ensureContentReceiver(tabId, provider);
       steps.push({ stage: 'attachment', outcome: 'found' });
-      const response = await withTimeout(
-        sendTabEvent(tabId, { type: 'content:check-launch', provider }), LAUNCH_CHECK_TIMEOUT_MS + 2_000,
+      const response = await withForegroundLaunch(testTabId, windowId, () => withTimeout(
+        sendTabEvent(testTabId, { type: 'content:check-launch', provider, useExistingDraft }), LAUNCH_CHECK_TIMEOUT_MS + 2_000,
         'The provider test tab did not finish setup.',
-      ) as (LaunchCheckResult & { steps: unknown }) | undefined;
+      )) as (LaunchCheckResult & { steps: unknown }) | undefined;
       if (!response || typeof response.ready !== 'boolean' || typeof response.detail !== 'string' || !Array.isArray(response.steps)) {
         throw new Error('The provider did not return a launch result.');
       }
@@ -433,8 +470,14 @@ async function createRun(queryInput: string, requestedWindowId?: number): Promis
   } catch {
     for (const providerRun of Object.values(providerRuns)) providerRun.degraded = true;
   }
-  await putRun(run);
-  await Promise.all(enabled.map((provider) => startContent(run, provider)));
+  for (const provider of enabled) foregroundLaunches.add(captureId(id, provider));
+  try {
+    await putRun(run);
+  } catch (error) {
+    for (const provider of enabled) foregroundLaunches.delete(captureId(id, provider));
+    throw error;
+  }
+  void startForegroundProviders(run, enabled);
   await broadcastRuns();
   return run;
 }
@@ -1826,7 +1869,7 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
       case 'diagnostics:read': return { ok: true, diagnostics: await readDiagnostics() };
       case 'diagnostics:check-launch':
         if (sender.url !== browser.runtime.getURL('/sidepanel.html')) return { ok: false, error: 'Open Local diagnostics to test a provider.' };
-        return { ok: true, launchCheck: await runLaunchCheck(message.provider) };
+        return { ok: true, launchCheck: await runLaunchCheck(message.provider, message.useExistingDraft === true) };
       case 'diagnostics:clear':
         await (await db()).clear('diagnostics');
         return { ok: true };

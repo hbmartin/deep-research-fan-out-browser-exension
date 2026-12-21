@@ -34,7 +34,7 @@ export type RuntimeRequest =
   | { type: 'provider:save'; runId: RunId; provider: ProviderId; attemptId?: string }
   | { type: 'provider:resolve-save'; runId: RunId; provider: ProviderId; attemptId: string; action: 'confirm' | 'dismiss' | 'copy' }
   | { type: 'diagnostics:read' | 'diagnostics:clear' }
-  | { type: 'diagnostics:check-launch'; provider: ProviderId }
+  | { type: 'diagnostics:check-launch'; provider: ProviderId; useExistingDraft?: boolean }
   | { type: 'provider:retry-capture'; runId: RunId; provider: ProviderId }
   | { type: 'provider:copy-retained-job'; runId: RunId; provider: ProviderId }
   | { type: 'provider:discard-blocked-job'; runId: RunId; provider: ProviderId }
@@ -61,12 +61,14 @@ export type BackgroundEvent = { type: 'runs:changed'; runs: Run[] } | {
   geminiAutoApprove: boolean;
   completionDebounceMs: number;
   resumeOnly: boolean;
+  awaitLaunch?: boolean;
   status: ProviderRunStatus;
   submittedAt?: number;
   researchTimedOutAt?: number;
   conversationKey?: string;
   captureAccepted?: boolean;
-} | { type: 'content:ping' | 'content:check-launch'; provider: ProviderId }
+} | { type: 'content:ping'; provider: ProviderId }
+  | { type: 'content:check-launch'; provider: ProviderId; useExistingDraft?: boolean }
   | { type: 'capture:dom-current'; provider: ProviderId; runId?: RunId; conversationKey?: string }
   | { type: 'capture:copy-now'; jobId: string; conversationKey?: string; expiresAt: number }
   | { type: 'content:stop'; runId: RunId };

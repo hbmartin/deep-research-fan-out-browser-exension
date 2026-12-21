@@ -156,6 +156,15 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
   assert.equal(existing.state.paste, 0);
   assert.ok(existing.trace.some((event) => event.launch.outcome === 'draft_present'));
 
+  const useExistingDraft = panel.getByLabel('Use a synced draft when present');
+  await useExistingDraft.check();
+  const reused = await dryRun('gemini', 'existing draft verified. Stopped before Send.');
+  assert.equal(reused.state.draft, existing.state.draft);
+  assert.equal(reused.state.paste, 0);
+  assert.equal(reused.state.nativeInput, 0);
+  assert.ok(reused.trace.some((event) => event.launch.insertion === 'existing' && event.launch.outcome === 'matched'));
+  await useExistingDraft.uncheck();
+
   useScenario('unavailable');
   await editor.fill(query);
   await panel.getByRole('button', { name: 'Run deep research', exact: true }).click();

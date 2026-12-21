@@ -4,6 +4,16 @@ const el = (id) => document.getElementById(id);
 const editor = el('prompt-textarea');
 const state = window.fixtureState = { sent: [], paste: 0, beforeInput: 0, nativeInput: 0, mode: false, opens: 0, voice: 0 };
 
+let geminiCanSend = false;
+function syncGeminiSend() {
+  el('send').disabled = !geminiCanSend || document.visibilityState !== 'visible';
+}
+function enableGeminiSend() {
+  geminiCanSend = true;
+  syncGeminiSend();
+}
+if (provider === 'gemini') document.addEventListener('visibilitychange', syncGeminiSend);
+
 const selectedIndicator = {
   claude: '<button aria-label="Research mode" aria-pressed="true">Research mode</button>',
   gemini: '<gem-button class="selected-item-gem-button"><button aria-label="Deselect Deep research">×</button></gem-button>',
@@ -27,13 +37,17 @@ if (provider === 'chatgpt' && scenario === 'supported') {
   const model = el('reasoning');
   model.addEventListener('pointerdown', () => {
     model.setAttribute('aria-expanded', 'true');
+    el('menu').setAttribute('role', 'menu');
     el('menu').innerHTML = '<div id="list" role="menuitem" data-model-picker-view-toggle="true">Select model</div><div id="choices" aria-hidden="true" inert><div id="default" role="menuitemradio" aria-checked="false" tabindex="-1">Default</div></div><div id="power" role="menuitem" data-reasoning-slider="true" tabindex="-1">Power <span role="slider" aria-valuenow="2">2</span></div>';
     el('list').addEventListener('click', () => {
       el('choices').removeAttribute('aria-hidden');
       el('choices').inert = false;
     });
-    el('default').addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' && !el('choices').inert) el('default').setAttribute('aria-checked', 'true');
+    el('default').addEventListener('click', () => {
+      if (el('choices').inert) return;
+      el('default').setAttribute('aria-checked', 'true');
+      el('choices').setAttribute('aria-hidden', 'true');
+      el('choices').inert = true;
     });
     el('power').addEventListener('keydown', (event) => {
       if (event.key === 'ArrowLeft' && el('default').getAttribute('aria-checked') === 'true') {
@@ -52,7 +66,10 @@ if (provider === 'chatgpt' && scenario === 'supported') {
   });
 }
 
-if (scenario === 'existing-draft' && provider === 'gemini') editor.innerText = 'Existing draft from the account.';
+if (scenario === 'existing-draft' && provider === 'gemini') {
+  editor.innerText = 'Existing draft from the account.';
+  enableGeminiSend();
+}
 if (scenario === 'duplicated-sample' && provider === 'chatgpt') {
   const sample = 'Compare two ways to reduce food waste at home.\nSummarize the evidence.';
   editor.innerText = sample + sample;
@@ -77,7 +94,8 @@ function toggleTools() {
   el('tools').setAttribute('aria-expanded', 'true');
   el('menu').innerHTML = {
     chatgpt: instant
-      ? '<button id="choice">Deep research Get detailed reports</button>' : '<button>Web search</button>',
+      ? '<button id="choice" data-plugin-impression-id="connector_openai_deep_research"><span>Deep research</span><span>Get a detailed report</span></button>'
+      : '<button>Web search</button>',
     claude: '<div id="choice" data-testid="add-menu-research" role="menuitemcheckbox" aria-checked="false">Research</div>',
     gemini: '<gem-menu-item id="more" role="menuitem" tabindex="-1" aria-haspopup="menu" aria-expanded="false">More tools</gem-menu-item>',
   }[provider];
@@ -102,13 +120,13 @@ editor.addEventListener('paste', (event) => {
   queueMicrotask(() => {
     editor.innerText = scenario === 'changed-draft' && provider === 'gemini' ? text + '\n' + text
       : provider === 'chatgpt' ? editor.innerText + text : text;
-    if (provider === 'gemini') setTimeout(() => { el('send').disabled = false; }, 700);
+    if (provider === 'gemini') setTimeout(enableGeminiSend, 700);
   });
 });
 editor.addEventListener('beforeinput', () => state.beforeInput++);
 editor.addEventListener('input', (event) => {
   if (event.isTrusted) state.nativeInput++;
-  if (provider === 'gemini') setTimeout(() => { el('send').disabled = false; }, 700);
+  if (provider === 'gemini') setTimeout(enableGeminiSend, 700);
 });
 el('send').addEventListener('click', () => {
   const mention = editor.querySelector('[app-mention-name="deep-research"]');

@@ -86,6 +86,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
         { kind: 'aria', role: 'button', name: /^(?:add files and more|choose tools|tools|deep research)$/i },
       ],
       modeOption: [
+        { kind: 'css', value: 'button[data-plugin-impression-id="connector_openai_deep_research"]' },
         { kind: 'aria', role: 'menuitemcheckbox', name: /^deep research\b/i },
         { kind: 'aria', role: 'menuitem', name: /^deep research\b/i },
         { kind: 'aria', role: 'button', name: /^deep research\b/i },
@@ -114,7 +115,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     quotaResponsePattern: commonQuotaResponse,
     selectors: {
       composer: [{ kind: 'css', value: '[contenteditable="true"][role="textbox"]' }, { kind: 'aria', role: 'textbox' }],
-      submitButton: [{ kind: 'aria', role: 'button', name: /send message|send/i }],
+      submitButton: [{ kind: 'testid', value: 'chat-input-send' }, { kind: 'aria', role: 'button', name: /^(?:send message|send)$/i }],
       modeEntry: [
         { kind: 'testid', value: 'chat-input-attach' },
         { kind: 'aria', role: 'button', name: /^(?:add files, connectors, and more|research mode|research|tools)$/i },
