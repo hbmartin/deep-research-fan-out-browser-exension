@@ -14,13 +14,15 @@ function currentText(element: HTMLElement): string {
   return element.innerText || element.textContent || '';
 }
 
-function verified(element: HTMLElement, text: string): boolean {
+export function draftMatches(element: HTMLElement, text: string): boolean {
   return normalized(currentText(element)) === normalized(text);
 }
 
-export function hasOtherDraft(element: HTMLElement, text: string): boolean {
+export function hasOtherDraft(element: HTMLElement, text: string, allowDuplicate = false): boolean {
   const draft = normalized(currentText(element));
-  return Boolean(draft && draft !== normalized(text));
+  const desired = normalized(text);
+  if (!draft || draft === desired) return false;
+  return !(allowDuplicate && draft.startsWith(desired) && draft.slice(desired.length).trimStart() === desired);
 }
 
 export async function injectQuery(
@@ -28,12 +30,13 @@ export async function injectQuery(
   kind: 'contenteditable' | 'textarea',
   text: string,
   record?: (method: InsertionMethod, outcome: DraftOutcome) => void,
+  strategy?: 'native-first',
 ): Promise<boolean> {
   if (!element.isConnected) {
     record?.('selection', 'unavailable');
     return false;
   }
-  if (verified(element, text)) {
+  if (draftMatches(element, text)) {
     record?.('existing', 'matched');
     return true;
   }
@@ -41,7 +44,7 @@ export async function injectQuery(
   const original = currentText(element);
   const outcome = (): DraftOutcome => {
     if (!element.isConnected) return 'unavailable';
-    if (verified(element, text)) return 'matched';
+    if (draftMatches(element, text)) return 'matched';
     return currentText(element) === original ? 'unchanged' : 'changed';
   };
   if (kind === 'textarea' && element instanceof HTMLTextAreaElement) {
@@ -58,6 +61,19 @@ export async function injectQuery(
     record?.('selection', 'unavailable');
     return false;
   }
+  const insertNative = async () => {
+    document.execCommand?.('insertText', false, text);
+    await Promise.resolve();
+    const inserted = outcome();
+    record?.('native', inserted);
+    return inserted;
+  };
+  if (strategy === 'native-first') {
+    const inserted = await insertNative();
+    if (inserted === 'matched') return true;
+    // The site's paste handler can append even when the DOM range selects the draft.
+    if (inserted !== 'unchanged' || normalized(original) || !selectComposer(element)) return false;
+  }
   let pasteHandled = false;
   let pasteDispatched = false;
   try {
@@ -70,20 +86,32 @@ export async function injectQuery(
   }
 
   await Promise.resolve();
+  if (pasteHandled && outcome() === 'unchanged') await waitForPaste(element, outcome);
   const pasted = outcome();
   record?.('paste', !pasteDispatched ? 'unavailable' : pasteHandled && pasted === 'unchanged' ? 'handled' : pasted);
   if (pasted === 'matched') return true;
   // A handled paste may still be reconciling the editor. A second insertion can append to it.
-  if (pasteHandled || pasted !== 'unchanged') return false;
+  if (strategy === 'native-first' || pasteHandled || pasted !== 'unchanged') return false;
   if (!selectComposer(element)) {
     record?.('selection', 'unavailable');
     return false;
   }
-  document.execCommand('insertText', false, text);
-  await Promise.resolve();
-  const inserted = outcome();
-  record?.('native', inserted);
-  return inserted === 'matched';
+  return await insertNative() === 'matched';
+}
+
+function waitForPaste(element: HTMLElement, outcome: () => DraftOutcome): Promise<void> {
+  return new Promise((resolve) => {
+    const observer = new MutationObserver(() => {
+      if (outcome() !== 'unchanged') finish();
+    });
+    const timeout = setTimeout(finish, 350);
+    function finish(): void {
+      observer.disconnect();
+      clearTimeout(timeout);
+      resolve();
+    }
+    observer.observe(element, { subtree: true, childList: true, characterData: true });
+  });
 }
 
 function selectComposer(element: HTMLElement): boolean {
@@ -101,4 +129,4 @@ export function submitWithEnter(element: HTMLElement): void {
   element.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
 }
 
-export const injectionTestHooks = { normalized, currentText, verified };
+export const injectionTestHooks = { normalized, currentText, verified: draftMatches };

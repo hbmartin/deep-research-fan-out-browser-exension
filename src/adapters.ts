@@ -18,6 +18,9 @@ export interface ProviderAdapter {
   entryPathPatterns: readonly RegExp[];
   conversationPathPatterns: readonly RegExp[];
   composerKind: 'contenteditable' | 'textarea';
+  draftInsertion?: 'native-first';
+  modeEntryActivation?: 'arrow-down';
+  confirmModeInMenu?: boolean;
   submitStrategy: 'button' | 'enter';
   citationMarkerStyle: 'numeric_bracket' | 'superscript' | 'markdown_link' | 'none';
   urlResolution: 'none' | 'follow_redirect';
@@ -63,16 +66,21 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
   chatgpt: {
     // Success markers verified in tests/fixtures/chatgpt-copy-feedback.json.
     copySuccessSelector: '[data-copy-state="copied"], svg use[href="#lightweight-conversation-check"]',
-    id: 'chatgpt', label: 'ChatGPT', version: 'chatgpt@0.2.2', origin: 'https://chatgpt.com', entryUrl: 'https://chatgpt.com/',
+    id: 'chatgpt', label: 'ChatGPT', version: 'chatgpt@0.2.3', origin: 'https://chatgpt.com', entryUrl: 'https://chatgpt.com/',
     entryPathPatterns: [/^\/$/],
     conversationPathPatterns: [/^\/c\/[^/]+$/, /^\/g\/[^/]+\/c\/[^/]+$/],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
+    draftInsertion: 'native-first',
     clarifyingPromptPattern: /^(?:(?:great|thanks|thank you|sure|certainly|absolutely|of course|i can help with that)[^.!?]{0,120}[.!?—,:-]\s*)?(?:before i begin\b|could you (?:please )?(?:clarify|specify)\b)/i,
     progressResponsePattern: commonProgressResponse,
     quotaResponsePattern: commonQuotaResponse,
     unavailableResearchMessage: 'ChatGPT did not show Deep research. If Instant is available, switch to it and reopen the + menu.',
     selectors: {
-      composer: [{ kind: 'testid', value: 'prompt-textarea' }, { kind: 'css', value: '#prompt-textarea' }, { kind: 'aria', role: 'textbox' }],
+      composer: [
+        { kind: 'css', value: '[contenteditable="true"][role="textbox"][aria-label="Ask ChatGPT" i]' },
+        { kind: 'css', value: '[contenteditable="true"]:is(#prompt-textarea, [data-testid="prompt-textarea"])' },
+        { kind: 'css', value: '[contenteditable="true"][role="textbox"]' },
+      ],
       submitButton: [{ kind: 'testid', value: 'send-button' }, { kind: 'aria', role: 'button', name: /send/i }],
       modeEntry: [
         { kind: 'aria', role: 'button', name: /^(?:add files and more|choose tools|tools|deep research)$/i },
@@ -93,10 +101,11 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     },
   },
   claude: {
-    id: 'claude', label: 'Claude', version: 'claude@0.1.2', origin: 'https://claude.ai', entryUrl: 'https://claude.ai/new',
+    id: 'claude', label: 'Claude', version: 'claude@0.1.3', origin: 'https://claude.ai', entryUrl: 'https://claude.ai/new',
     entryPathPatterns: [/^\/new$/],
     conversationPathPatterns: [/^\/chat\/[^/]+$/],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
+    modeEntryActivation: 'arrow-down',
     progressResponsePattern: commonProgressResponse,
     quotaResponsePattern: commonQuotaResponse,
     selectors: {
@@ -121,11 +130,12 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     },
   },
   gemini: {
-    id: 'gemini', label: 'Gemini', version: 'gemini@0.1.3', origin: 'https://gemini.google.com', entryUrl: 'https://gemini.google.com/app',
+    id: 'gemini', label: 'Gemini', version: 'gemini@0.1.4', origin: 'https://gemini.google.com', entryUrl: 'https://gemini.google.com/app',
     entryPathPatterns: [/^\/(?:u\/\d+\/)?app$/],
     conversationPathPatterns: [/^\/(?:u\/\d+\/)?app\/(?!download$)[^/]+$/],
     authenticationOrigins: ['https://accounts.google.com'],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'superscript', urlResolution: 'follow_redirect',
+    confirmModeInMenu: true,
     progressResponsePattern: commonProgressResponse,
     quotaResponsePattern: commonQuotaResponse,
     selectors: {
@@ -154,7 +164,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     },
   },
   grok: {
-    id: 'grok', label: 'Grok', version: 'grok@0.2.3', origin: 'https://grok.com', entryUrl: 'https://grok.com/',
+    id: 'grok', label: 'Grok', version: 'grok@0.2.4', origin: 'https://grok.com', entryUrl: 'https://grok.com/',
     entryPathPatterns: [/^\/$/],
     conversationPathPatterns: [/^\/c\/[^/]+$/],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
@@ -162,7 +172,10 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     quotaResponsePattern: commonQuotaResponse,
     unavailableResearchMessage: 'Grok did not show a dedicated DeepSearch control. Open the tab to continue manually.',
     selectors: {
-      composer: [{ kind: 'css', value: '[contenteditable="true"][role="textbox"]' }, { kind: 'aria', role: 'textbox' }],
+      composer: [
+        { kind: 'css', value: '[contenteditable="true"][role="textbox"][aria-label="Message Grok" i]' },
+        { kind: 'css', value: '[contenteditable="true"][role="textbox"]' },
+      ],
       submitButton: [{ kind: 'aria', role: 'button', name: /submit|send/i }],
       modeEntry: [{ kind: 'aria', role: 'button', name: /^(?:deep\s?search|deep research|select mode|switch mode|mode)$/i }],
       modeOption: [
