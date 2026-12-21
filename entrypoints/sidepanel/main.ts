@@ -129,6 +129,10 @@ function providerRow(run: Run, provider: ProviderId): HTMLElement {
       await command({ type: 'provider:copy-current', runId: run.id, provider });
       setNotice(`${ADAPTERS[provider].label} current response copied.`);
     }));
+    actions.append(button('Download current', async () => {
+      await command({ type: 'provider:download-current', runId: run.id, provider });
+      setNotice(`${ADAPTERS[provider].label} Markdown download started.`);
+    }, 'secondary'));
   }
   if (providerRun.captureRecoveryInProgress) {
     row.append(element('p', 'warning', 'Retrying the retained report…'));

@@ -2808,17 +2808,20 @@ describe('coordinator run guards', () => {
     const calls: string[] = [];
     let releaseFirst!: () => void;
     const firstRemoval = new Promise<void>((resolve) => { releaseFirst = resolve; });
-    vi.mocked(browser.contextMenus.remove)
-      .mockImplementationOnce(async () => { calls.push('remove:first'); await firstRemoval; })
-      .mockImplementationOnce(async () => { calls.push('remove:second'); });
-    vi.mocked(browser.contextMenus.create).mockImplementation(() => { calls.push('create'); return 1; });
+    vi.mocked(browser.contextMenus.remove).mockImplementation(async (id) => {
+      calls.push(`remove:${id}`);
+      if (calls.length === 1) await firstRemoval;
+    });
+    vi.mocked(browser.contextMenus.create).mockImplementation(({ id }) => { calls.push(`create:${id}`); return 1; });
 
     const first = coordinatorTestHooks.registerCopyCurrentContextMenu();
     const second = coordinatorTestHooks.registerCopyCurrentContextMenu();
-    await vi.waitFor(() => expect(calls).toEqual(['remove:first']));
+    await vi.waitFor(() => expect(calls).toEqual(['remove:copy-current-research-response']));
     releaseFirst();
     await Promise.all([first, second]);
-    expect(calls).toEqual(['remove:first', 'create', 'remove:second', 'create']);
+    const registration = ['remove:copy-current-research-response', 'create:copy-current-research-response',
+      'remove:download-current-research-response', 'create:download-current-research-response'];
+    expect(calls).toEqual([...registration, ...registration]);
   });
 
   it('notifies when a context-menu current-response copy fails', async () => {

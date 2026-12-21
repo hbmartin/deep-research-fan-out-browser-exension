@@ -16,6 +16,7 @@ import { ATTENTION_PROVIDER_STATUSES, isTerminalProviderStatus, PROVIDERS, type 
 
 const ALARM_NAME = 'reconcile-runs';
 const COPY_CURRENT_MENU_ID = 'copy-current-research-response';
+const DOWNLOAD_CURRENT_MENU_ID = 'download-current-research-response';
 const MAX_CONCURRENT_CAPTURE_TASKS = 2;
 const COPY_REQUEST_VALID_MS = 4_000;
 const COPY_REQUEST_TIMEOUT_MS = 6_000;
@@ -304,17 +305,22 @@ async function updateBadge(runs: Run[]): Promise<void> {
   await platform.setBadge(unread ? String(unread) : '', '#475467');
 }
 
+async function injectContentScript(tabId: number, script: 'providers' | 'chatgpt-plan', allFrames = false): Promise<void> {
+  const file = `/content-scripts/${script}.js`;
+  const extensionBrowser = browser as typeof browser & {
+    scripting?: { executeScript(options: { target: { tabId: number; allFrames?: boolean }; files: string[] }): Promise<unknown> };
+  };
+  if (extensionBrowser.scripting) await extensionBrowser.scripting.executeScript({ target: allFrames ? { tabId, allFrames } : { tabId }, files: [file] });
+  else await browser.tabs.executeScript(tabId, allFrames ? { file, allFrames } : { file });
+}
+
 async function ensureContentReceiver(tabId: number, provider: ProviderId): Promise<void> {
   try {
     await sendTabEvent(tabId, { type: 'content:ping', provider });
   } catch (error) {
     // A rejected application request is not evidence that the receiver is missing.
     if (!/receiving end does not exist|could not establish connection|no receiver/i.test(String(error))) throw error;
-    const extensionBrowser = browser as typeof browser & {
-      scripting?: { executeScript(options: { target: { tabId: number }; files: string[] }): Promise<unknown> };
-    };
-    if (extensionBrowser.scripting) await extensionBrowser.scripting.executeScript({ target: { tabId }, files: ['/content-scripts/providers.js'] });
-    else await browser.tabs.executeScript(tabId, { file: '/content-scripts/providers.js' });
+    await injectContentScript(tabId, 'providers');
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
@@ -608,7 +614,8 @@ function validateCurrentResponseSnapshot(value: unknown): CurrentResponseSnapsho
     || typeof candidate.pageUrl !== 'string'
     || (candidate.activeRunId !== undefined && typeof candidate.activeRunId !== 'string')
     || (candidate.conversationKey !== undefined && typeof candidate.conversationKey !== 'string')
-    || typeof candidate.domMarkdown !== 'string' || !candidate.domMarkdown.trim()
+    || typeof candidate.domMarkdown !== 'string' || (!candidate.domMarkdown.trim()
+      && !(candidate.provider === 'chatgpt' && typeof candidate.reportFrameUrl === 'string' && isChatGptPlanUrl(candidate.reportFrameUrl)))
     || !Array.isArray(candidate.domCitations)) {
     throw new Error('Provider returned an invalid response snapshot.');
   }
@@ -633,6 +640,8 @@ function validateCurrentResponseSnapshot(value: unknown): CurrentResponseSnapsho
     conversationKey: candidate.conversationKey,
     domMarkdown: candidate.domMarkdown,
     domCitations: candidate.domCitations,
+    reportFrameUrl: candidate.provider === 'chatgpt' && typeof candidate.reportFrameUrl === 'string'
+      && isChatGptPlanUrl(candidate.reportFrameUrl) ? candidate.reportFrameUrl : undefined,
   };
 }
 
@@ -681,7 +690,7 @@ function assertCurrentResponseIdentity(
   }
 }
 
-async function copyCurrentResponse(tabId: number, provider: ProviderId, expected?: ExpectedCurrentResponse): Promise<void> {
+async function readCurrentResponse(tabId: number, provider: ProviderId, expected?: ExpectedCurrentResponse) {
   const tab = await browser.tabs.get(tabId);
   const operationPage = requireSupportedProviderPage(tab.url, provider);
   const expectedConversationKey = normalizeConversationKey(expected?.conversationKey, provider);
@@ -695,52 +704,83 @@ async function copyCurrentResponse(tabId: number, provider: ProviderId, expected
   }
   await ensureContentReceiver(tabId, provider);
   const operationConversationKey = operationPage.kind === 'conversation' ? operationPage.key : undefined;
-  const snapshot = validateCurrentResponseSnapshot(await sendTabEvent(tabId, {
+  let snapshot = validateCurrentResponseSnapshot(await sendTabEvent(tabId, {
     type: 'capture:dom-current', provider, runId: expected?.runId, conversationKey: operationConversationKey,
   }));
   assertCurrentResponseIdentity(snapshot, provider, operationPage, expected);
+  let title = tab.title;
+  if (snapshot.reportFrameUrl) {
+    const frameUrl = snapshot.reportFrameUrl;
+    const readFrame = () => sendTabEvent(tabId, { type: 'chatgpt:read-plan-report', frameUrl });
+    let report = await readFrame().catch(() => undefined);
+    if (report === undefined) {
+      await injectContentScript(tabId, 'chatgpt-plan', true).catch(() => undefined);
+      report = await readFrame().catch(() => undefined);
+    }
+    if (!report || typeof report !== 'object') throw new Error('Open the completed ChatGPT research report before exporting.');
+    const payload = report as { title?: unknown; domMarkdown?: unknown; domCitations?: unknown };
+    snapshot = validateCurrentResponseSnapshot({ ...snapshot, reportFrameUrl: undefined,
+      domMarkdown: payload.domMarkdown, domCitations: payload.domCitations });
+    if (typeof payload.title === 'string' && payload.title.trim()) title = payload.title;
+  }
   const resolved = await resolveCitationUrls(provider, snapshot.domCitations);
   const reconciled = reconcileCitations(snapshot.domMarkdown, resolved.citations, ADAPTERS[provider].citationMarkerStyle);
-  await withClipboardLock(async () => {
+  const confirmPage = async () => {
     const currentTab = await browser.tabs.get(tabId);
     const currentPage = requireSupportedProviderPage(currentTab.url, provider);
     if (!providerPagesMatch(currentPage, operationPage, provider)) {
-      throw new CoordinatorRequestError('Provider tab changed before the response could be copied.', 'conversation_mismatch');
+      throw new CoordinatorRequestError('Provider tab changed before the response could be exported.', 'conversation_mismatch');
     }
-    await createPlatform().writeClipboard(buildCurrentResponseCopy(reconciled.markdown, reconciled.citations));
+  };
+  return { title, markdown: buildCurrentResponseCopy(reconciled.markdown, reconciled.citations), confirmPage };
+}
+
+async function copyCurrentResponse(tabId: number, provider: ProviderId, expected?: ExpectedCurrentResponse): Promise<void> {
+  const report = await readCurrentResponse(tabId, provider, expected);
+  await withClipboardLock(async () => {
+    await report.confirmPage();
+    await createPlatform().writeClipboard(report.markdown);
   });
+}
+
+async function downloadCurrentResponse(tabId: number, provider: ProviderId, expected?: ExpectedCurrentResponse): Promise<void> {
+  const report = await readCurrentResponse(tabId, provider, expected);
+  const filename = `${provider}-${slugify(report.title ?? 'research-report')}.md`;
+  const result = await createPlatform().downloadText(filename, report.markdown, report.confirmPage);
+  if ('error' in result) throw result.error;
 }
 
 async function registerCopyCurrentContextMenu(): Promise<void> {
   const registration = contextMenuRegistrationTail.catch(() => undefined).then(async () => {
-    await browser.contextMenus.remove(COPY_CURRENT_MENU_ID).catch(() => undefined);
-    browser.contextMenus.create({
-      id: COPY_CURRENT_MENU_ID,
-      title: 'Copy current response',
-      contexts: ['page'],
-      documentUrlPatterns: Object.values(ADAPTERS).map((adapter) => `${adapter.origin}/*`),
-    });
+    const documentUrlPatterns = Object.values(ADAPTERS).map((adapter) => `${adapter.origin}/*`);
+    for (const [id, title] of [[COPY_CURRENT_MENU_ID, 'Copy current response'], [DOWNLOAD_CURRENT_MENU_ID, 'Download current Markdown']] as const) {
+      await browser.contextMenus.remove(id).catch(() => undefined);
+      browser.contextMenus.create({ id, title, contexts: ['page'], documentUrlPatterns });
+    }
   });
   contextMenuRegistrationTail = registration;
   await registration;
 }
 
 async function handleCopyCurrentContextMenu(info: Browser.contextMenus.OnClickData, tab?: Browser.tabs.Tab): Promise<void> {
-  if (info.menuItemId !== COPY_CURRENT_MENU_ID) return;
+  const download = info.menuItemId === DOWNLOAD_CURRENT_MENU_ID;
+  if (!download && info.menuItemId !== COPY_CURRENT_MENU_ID) return;
+  const action = download ? 'download' : 'copy';
   const provider = tab?.url ? providerFromUrl(tab.url) : undefined;
   try {
-    if (tab?.id === undefined || !provider) throw new Error('Open a supported provider response before copying.');
-    await copyCurrentResponse(tab.id, provider);
+    if (tab?.id === undefined || !provider) throw new Error('Open a supported provider response before exporting.');
+    await (download ? downloadCurrentResponse : copyCurrentResponse)(tab.id, provider);
   } catch (error) {
     await createPlatform().notify(
-      `copy-current:${tab?.id ?? 'unavailable'}`,
-      'Could not copy current response',
+      `${action}-current:${tab?.id ?? 'unavailable'}`,
+      `Could not ${action} current response`,
       error instanceof Error ? error.message : String(error),
     ).catch(() => undefined);
     return;
   }
   await createPlatform().notify(
-    `copy-current:${tab!.id}`, `${ADAPTERS[provider!].label} response copied`, 'The current normalized response is on your clipboard.',
+    `${action}-current:${tab!.id}`, `${ADAPTERS[provider!].label} ${download ? 'Markdown download started' : 'response copied'}`,
+    download ? 'The Markdown file includes the report and its available sources.' : 'The current normalized response is on your clipboard.',
   ).catch((error) => console.error('Could not show the Copy current success notification.', errorKind(error)));
 }
 
@@ -1850,25 +1890,32 @@ async function authorizeChatGptPlanStart(sender: Browser.runtime.MessageSender):
   return value;
 }
 
+async function checkChatGptReportOwner(sender: Browser.runtime.MessageSender) {
+  const owner = await resolveChatGptPlanSender(sender);
+  if (!owner) return { status: 'denied' } as const;
+  const { run, tabId, conversationKey, frameUrl } = owner;
+  const provider = run.providerRuns.chatgpt!;
+  if (provider.detachedAt !== undefined || isSetupProviderStatus(provider.status)
+    || (provider.conversationKey && !conversationKeysMatch(provider.conversationKey, conversationKey, 'chatgpt'))) return { status: 'denied' } as const;
+  if (provider.status === 'complete' || provider.status === 'capturing') return { status: 'accepted' } as const;
+  if (isTerminalProviderStatus(provider.status)) return { status: 'denied' } as const;
+  if (provider.status === 'manual_required' && provider.submittedAt === undefined) return { status: 'waiting' } as const;
+  const owned = await browser.tabs.sendMessage(tabId, {
+    type: 'chatgpt:check-plan-owner', runId: run.id, conversationKey, reportFrameUrl: frameUrl,
+  }, { frameId: 0 }).catch(() => false);
+  if (owned !== true) return { status: 'waiting' } as const;
+  const tab = await browser.tabs.get(tabId).catch(() => undefined);
+  if (!tab?.url || !conversationKeysMatch(tab.url, conversationKey, 'chatgpt')) return { status: 'denied' } as const;
+  return { status: 'ready', tab, run, provider, conversationKey } as const;
+}
+
 async function captureChatGptPlanReport(
   report: Extract<RuntimeRequest, { type: 'chatgpt:completed-plan-report' }>,
   sender: Browser.runtime.MessageSender,
 ): Promise<'accepted' | 'waiting' | 'denied'> {
-  const owner = await resolveChatGptPlanSender(sender);
-  if (!owner) return 'denied';
-  const { run, tabId, conversationKey, frameUrl } = owner;
-  const provider = run.providerRuns.chatgpt!;
-  if (provider.detachedAt !== undefined || isSetupProviderStatus(provider.status)
-    || (provider.conversationKey && !conversationKeysMatch(provider.conversationKey, conversationKey, 'chatgpt'))) return 'denied';
-  if (provider.status === 'complete' || provider.status === 'capturing') return 'accepted';
-  if (isTerminalProviderStatus(provider.status)) return 'denied';
-  if (provider.status === 'manual_required' && provider.submittedAt === undefined) return 'waiting';
-  const owned = await browser.tabs.sendMessage(tabId, {
-    type: 'chatgpt:check-plan-owner', runId: run.id, conversationKey, reportFrameUrl: frameUrl,
-  }, { frameId: 0 }).catch(() => false);
-  if (owned !== true) return 'waiting';
-  const tab = await browser.tabs.get(tabId).catch(() => undefined);
-  if (!tab?.url || !conversationKeysMatch(tab.url, conversationKey, 'chatgpt')) return 'denied';
+  const owner = await checkChatGptReportOwner(sender);
+  if (owner.status !== 'ready') return owner.status;
+  const { tab, run, provider, conversationKey } = owner;
   // The embedding page attested that the sandbox frame belongs to this run.
   const verifiedSender = { ...sender, tab, url: tab.url, frameId: 0 };
   try {
@@ -1891,6 +1938,7 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
   try {
     switch (message.type) {
       case 'chatgpt:check-plan-start': return { ok: true, chatgptPlan: await authorizeChatGptPlanStart(sender) };
+      case 'chatgpt:check-plan-report': return { ok: true, chatgptReport: (await checkChatGptReportOwner(sender)).status };
       case 'chatgpt:completed-plan-report': return { ok: true, chatgptReport: await captureChatGptPlanReport(message, sender) };
       case 'runs:list': return { ok: true, runs: await listRuns() };
       case 'run:start': return { ok: true, run: await createRun(message.query, message.windowId) };
@@ -1931,7 +1979,8 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
         });
         await broadcastRuns(); return { ok: true };
       }
-      case 'provider:copy-current': {
+      case 'provider:copy-current':
+      case 'provider:download-current': {
         const run = await getRun(message.runId);
         const providerRun = run?.providerRuns[message.provider];
         if (!run || !providerRun) throw new Error('Provider run not found.');
@@ -1943,7 +1992,8 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
             providerSnapshot(providerRun),
           );
         }
-        await copyCurrentResponse(providerRun.tabId, message.provider, {
+        const exportResponse = message.type === 'provider:copy-current' ? copyCurrentResponse : downloadCurrentResponse;
+        await exportResponse(providerRun.tabId, message.provider, {
           runId: run.id,
           conversationKey,
         });

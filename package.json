@@ -2,7 +2,7 @@
   "name": "deep-research-fan-out",
   "description": "Run deep research across ChatGPT, Claude, Gemini, and Grok.",
   "private": true,
-  "version": "0.1.8",
+  "version": "0.1.9",
   "type": "module",
   "scripts": {
     "dev": "wxt -b chrome --mv3",

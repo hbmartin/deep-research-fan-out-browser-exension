@@ -4,9 +4,10 @@
 <template id="report">
   <div>Research in progress</div>
   <button aria-label="Export">Export</button>
+  <button aria-label="Sources and activity">Sources and activity</button>
   <div class="_reportPage_fixture">
     <h1>Bicycle commuting evidence</h1>
-    <p>Protected routes improved travel-time reliability.</p>
+    <p>Protected routes improved travel-time reliability.<sup data-citation-index="1" data-citation-interactive="true">1</sup></p>
     <h2>Sources</h2>
     <p><a href="https://example.org/transit-study">Transit study</a></p>
   </div>
@@ -27,6 +28,18 @@
   const main = plan.querySelector('main');
   main.addEventListener('fixture:render-report', () => {
     main.replaceChildren(plan.importNode(document.getElementById('report').content, true));
+    main.querySelector('[aria-label="Sources and activity"]').addEventListener('click', () => {
+      main.insertAdjacentHTML('beforeend', `<div role="tablist"><button role="tab" aria-selected="true" aria-controls="fixture-citations">Sources</button></div>
+        <div role="tabpanel" id="fixture-citations">
+          <section aria-label="Citations"><button aria-label="Open source 1"></button></section>
+          <section aria-label="Sources scanned"><a href="https://example.org/scanned-only">Scanned only</a></section>
+        </div>`);
+      const source = main.querySelector('[aria-label="Open source 1"]');
+      const anchor = plan.createElement('a');
+      anchor.href = 'https://example.org/numbered-citation';
+      anchor.textContent = 'Numbered citation';
+      source.append(anchor);
+    }, { once: true });
   });
   main.addEventListener('fixture:complete-report', () => {
     main.firstElementChild.textContent = 'Research completed in 2m';

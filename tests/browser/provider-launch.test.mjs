@@ -229,13 +229,13 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
   }
 });
 
-test('Claude and Grok save completed reports from their live page layouts', { timeout: 45_000 }, async (t) => {
+test('Claude, Gemini and Grok save completed reports with sources from their live page layouts', { timeout: 45_000 }, async (t) => {
   const { panel, useScenario } = await openFixtureBrowser(t);
   useScenario('completed-reports');
   await panel.evaluate(async () => {
     const disable = { enabled: false, appendString: '', completionDebounceMs: 3000 };
     const enable = { ...disable, enabled: true };
-    await chrome.storage.sync.set({ 'settings.provider.chatgpt.v1': disable, 'settings.provider.gemini.v1': disable,
+    await chrome.storage.sync.set({ 'settings.provider.chatgpt.v1': disable, 'settings.provider.gemini.v1': enable,
       'settings.provider.claude.v1': enable, 'settings.provider.grok.v1': enable });
   });
   await panel.getByLabel('Research query').fill(query);
@@ -243,12 +243,12 @@ test('Claude and Grok save completed reports from their live page layouts', { ti
   const latestRun = () => panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs?.[0]);
   const deadline = Date.now() + 30_000;
   let run = await latestRun();
-  while ([run?.providerRuns.claude?.status, run?.providerRuns.grok?.status].some((status) => status !== 'complete') && Date.now() < deadline) {
+  const providers = ['claude', 'gemini', 'grok'];
+  while (providers.some((provider) => run?.providerRuns[provider]?.status !== 'complete') && Date.now() < deadline) {
     await delay(100);
     run = await latestRun();
   }
-  assert.equal(run?.providerRuns.claude?.status, 'complete', JSON.stringify(run?.providerRuns.claude));
-  assert.equal(run?.providerRuns.grok?.status, 'complete', JSON.stringify(run?.providerRuns.grok));
+  for (const provider of providers) assert.equal(run?.providerRuns[provider]?.status, 'complete', JSON.stringify(run?.providerRuns[provider]));
   const captures = await panel.evaluate(async () => {
     const database = await new Promise((resolve, reject) => {
       const request = indexedDB.open('deep-research-fan-out');
@@ -266,7 +266,14 @@ test('Claude and Grok save completed reports from their live page layouts', { ti
   const claude = captures.find((capture) => capture.title === 'Claude’s full report');
   assert.match(claude?.rawMarkdown ?? '', /complete methodology/);
   assert.doesNotMatch(claude.rawMarkdown, /brief conversation summary/);
-  assert.match(captures.find((capture) => capture.title === 'Grok’s finished report')?.rawMarkdown ?? '', /cited research/);
+  const grok = captures.find((capture) => capture.title === 'Grok’s finished report');
+  assert.match(grok?.rawMarkdown ?? '', /cited research/);
+  assert.ok(grok.citations.some((entry) => entry.url === 'https://example.com/grok-popover-source'));
+  const gemini = captures.find((capture) => capture.title === 'Gemini’s full report');
+  assert.match(gemini?.rawMarkdown ?? '', /full research findings/);
+  assert.match(gemini.rawMarkdown, /\| Study \| Result \|\n\| --- \| --- \|/);
+  assert.doesNotMatch(gemini.rawMarkdown, /brief conversation summary/);
+  assert.deepEqual(gemini.citations.map((entry) => entry.url), ['https://example.com/gemini-used-source']);
 });
 
 test('ChatGPT starts the owned plan once and captures only the completed embedded report', { timeout: 45_000 }, async (t) => {
@@ -320,6 +327,8 @@ test('ChatGPT starts the owned plan once and captures only the completed embedde
   await renderReport(card(unowned), true);
   await delay(2500);
   assert.equal((await chatgptRun())?.status, 'researching');
+  assert.equal(await card(tab, 1).getByRole('tab', { name: 'Sources' }).count(), 0);
+  assert.equal(await card(unowned).getByRole('tab', { name: 'Sources' }).count(), 0);
   assert.equal((await diagnostics(panel)).events.filter((event) => event.provider === 'chatgpt' && event.event === 'capture.accept').length, 0);
 
   await tab.locator('iframe[title="Deep research"]').nth(1).evaluate((frame) => frame.remove());
@@ -350,7 +359,18 @@ test('ChatGPT starts the owned plan once and captures only the completed embedde
   assert.match(capture.rawMarkdown, /^# Bicycle commuting evidence\n/);
   assert.match(capture.rawMarkdown, /Protected routes improved travel-time reliability/);
   assert.match(capture.rawMarkdown, /\[Transit study\]\(https:\/\/example.org\/transit-study\)/);
+  assert.match(capture.rawMarkdown, /\[1\]\(https:\/\/example.org\/numbered-citation\)/);
   assert.doesNotMatch(capture.rawMarkdown, /Research completed|Proposed research plan|Export/);
-  assert.equal(capture.citations[0]?.url, 'https://example.org/transit-study');
+  assert.deepEqual(capture.citations.map((entry) => entry.url).sort(), [
+    'https://example.org/numbered-citation', 'https://example.org/transit-study',
+  ]);
   assert.equal((await diagnostics(panel)).events.filter((event) => event.provider === 'chatgpt' && event.event === 'capture.accept').length, 1);
+
+  const downloaded = await panel.evaluate(async () => {
+    const runId = (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs[0].id;
+    return chrome.runtime.sendMessage({ type: 'provider:download-current', runId, provider: 'chatgpt' });
+  });
+  assert.deepEqual(downloaded, { ok: true });
+  await panel.waitForFunction(async () => (await chrome.downloads.search({ state: 'complete' }))
+    .some((item) => item.filename.endsWith('chatgpt-bicycle-commuting-evidence.md')));
 });

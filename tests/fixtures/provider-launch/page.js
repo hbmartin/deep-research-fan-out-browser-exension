@@ -177,11 +177,45 @@ el('send').addEventListener('click', () => {
       <div id="response-grok-report"><div data-testid="assistant-message" role="article">
         <h1>Grok’s finished report</h1><p>This response compares the observations and traces them back to the cited research.</p>
         <a href="https://example.com/grok-evidence">Grok evidence</a></div>
-        <div data-testid="response-footer-actions"><div role="toolbar" aria-label="Response actions">
+        <div data-testid="response-footer-actions"><button data-testid="conversation-response-sources" aria-haspopup="dialog" aria-expanded="false">1 source</button><div role="toolbar" aria-label="Response actions">
           <button aria-label="Copy response">Copy response</button>
         </div></div>
       </div>
     </div>`;
+    const toggle = document.querySelector('[data-testid="conversation-response-sources"]');
+    toggle.addEventListener('click', () => {
+      const existing = el('grok-response-sources');
+      if (existing) {
+        existing.remove();
+        toggle.setAttribute('aria-expanded', 'false');
+        toggle.removeAttribute('aria-controls');
+        return;
+      }
+      toggle.setAttribute('aria-expanded', 'true');
+      toggle.setAttribute('aria-controls', 'grok-response-sources');
+      document.body.insertAdjacentHTML('beforeend', '<div role="dialog" id="grok-response-sources"><a href="https://example.com/grok-popover-source">Grok’s popup source</a></div>');
+    });
+  } else if (provider === 'gemini' && scenario === 'completed-reports') {
+    history.pushState(null, '', '/app/gemini-final-report');
+    el('research').innerHTML = `<model-response><p>Gemini’s brief conversation summary.</p>
+      <immersive-entry-chip><gem-processing-card class="completed"><span class="card-title">Gemini’s research card</span></gem-processing-card></immersive-entry-chip>
+    </model-response>`;
+    document.querySelector('gem-processing-card').addEventListener('click', () => {
+      if (document.querySelector('deep-research-immersive-panel')) return;
+      el('research').insertAdjacentHTML('beforeend', `<deep-research-immersive-panel><h2>Gemini’s research card</h2>
+        <div id="extended-response-markdown-content" aria-busy="false"><h1>Gemini’s full report</h1><p>Gemini’s artifact contains the full research findings.</p>
+        <table><thead><tr><th>Study</th><th>Result</th></tr></thead><tbody><tr><td>Trial</td><td>Verified</td></tr></tbody></table></div>
+        <deep-research-source-lists><collapsible-button data-test-id="used-sources-button"><button aria-expanded="false">Sources used in the report</button></collapsible-button>
+        <div class="used-sources" hidden><a href="https://example.com/gemini-used-source">Gemini used study</a></div>
+        <div class="unused-sources"><a href="https://example.com/gemini-unused-source">Gemini unused study</a></div></deep-research-source-lists>
+      </deep-research-immersive-panel>`);
+      const toggle = document.querySelector('[data-test-id="used-sources-button"] button');
+      toggle.addEventListener('click', () => {
+        const list = document.querySelector('.used-sources');
+        list.hidden = !list.hidden;
+        toggle.setAttribute('aria-expanded', String(!list.hidden));
+      });
+    });
   } else {
     el('research').insertAdjacentHTML('beforeend', '<button data-testid="stop-button" aria-label="Stop response">Stop</button>');
   }
