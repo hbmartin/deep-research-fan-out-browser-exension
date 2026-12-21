@@ -85,7 +85,8 @@ export async function traceLaunch(id: string, provider: ProviderId, dryRun: bool
     if (!candidate || !candidate.stage || !LAUNCH_STAGES.includes(candidate.stage)
       || !candidate.outcome || !LAUNCH_OUTCOMES.includes(candidate.outcome)) continue;
     const { stage, outcome, insertion, selectorIndex, elapsedMs } = candidate;
-    const chain = stage === 'attachment' || stage === 'draft' || stage === 'result' ? undefined : adapter.selectors[stage];
+    const chain = stage === 'attachment' || stage === 'draft' || stage === 'modePrerequisite' || stage === 'result'
+      ? undefined : adapter.selectors[stage];
     const selector = typeof selectorIndex === 'number' && Number.isInteger(selectorIndex) ? chain?.[selectorIndex] : undefined;
     entries.push({
       at,

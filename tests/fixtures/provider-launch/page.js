@@ -5,19 +5,51 @@ const editor = el('prompt-textarea');
 const state = window.fixtureState = { sent: [], paste: 0, beforeInput: 0, nativeInput: 0, mode: false, opens: 0, voice: 0 };
 
 const selectedIndicator = {
-  chatgpt: '<span data-testid="deep-research-pill">Deep research selected</span>',
   claude: '<button aria-label="Research mode" aria-pressed="true">Research mode</button>',
-  gemini: '<span class="gem-attachment-content"><button aria-label="close Deep research">×</button></span>',
+  gemini: '<gem-button class="selected-item-gem-button"><button aria-label="Deselect Deep research">×</button></gem-button>',
 };
 
 function chooseResearch() {
   state.mode = true;
   if (provider === 'grok') el('deep').setAttribute('aria-pressed', 'true');
-  else if (provider !== 'gemini' || scenario === 'changed-draft') {
+  else if (provider === 'chatgpt') {
+    editor.insertAdjacentHTML('beforeend', ' <span contenteditable="false" app-mention-name="deep-research" app-mention-path="app://connector_openai_deep_research">Deep research</span>');
+  } else if (provider === 'claude' || ['supported', 'changed-draft'].includes(scenario)) {
     el('research').innerHTML = selectedIndicator[provider];
   }
   el('menu').replaceChildren();
   el('tools')?.setAttribute('aria-expanded', 'false');
+}
+
+let instant = false;
+if (provider === 'chatgpt' && scenario === 'supported') {
+  el('tools').insertAdjacentHTML('afterend', '<button id="reasoning" aria-label="Select ChatGPT model" aria-haspopup="menu" aria-expanded="false" data-selected-reasoning-effort="high">Astra High</button>');
+  const model = el('reasoning');
+  model.addEventListener('pointerdown', () => {
+    model.setAttribute('aria-expanded', 'true');
+    el('menu').innerHTML = '<div id="list" role="menuitem" data-model-picker-view-toggle="true">Select model</div><div id="choices" aria-hidden="true" inert><div id="default" role="menuitemradio" aria-checked="false" tabindex="-1">Default</div></div><div id="power" role="menuitem" data-reasoning-slider="true" tabindex="-1">Power <span role="slider" aria-valuenow="2">2</span></div>';
+    el('list').addEventListener('click', () => {
+      el('choices').removeAttribute('aria-hidden');
+      el('choices').inert = false;
+    });
+    el('default').addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !el('choices').inert) el('default').setAttribute('aria-checked', 'true');
+    });
+    el('power').addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowLeft' && el('default').getAttribute('aria-checked') === 'true') {
+        const slider = el('power').querySelector('[role="slider"]');
+        const next = Number(slider.getAttribute('aria-valuenow')) - 1;
+        slider.setAttribute('aria-valuenow', String(next));
+        if (next === 0) {
+          instant = true;
+          model.setAttribute('data-selected-reasoning-effort', 'none');
+        }
+      } else if (event.key === 'Escape') {
+        model.setAttribute('aria-expanded', 'false');
+        el('menu').replaceChildren();
+      }
+    });
+  });
 }
 
 if (scenario === 'existing-draft' && provider === 'gemini') editor.innerText = 'Existing draft from the account.';
@@ -44,7 +76,7 @@ function toggleTools() {
   state.opens++;
   el('tools').setAttribute('aria-expanded', 'true');
   el('menu').innerHTML = {
-    chatgpt: scenario === 'supported'
+    chatgpt: instant
       ? '<button id="choice">Deep research Get detailed reports</button>' : '<button>Web search</button>',
     claude: '<div id="choice" data-testid="add-menu-research" role="menuitemcheckbox" aria-checked="false">Research</div>',
     gemini: '<gem-menu-item id="more" role="menuitem" tabindex="-1" aria-haspopup="menu" aria-expanded="false">More tools</gem-menu-item>',
@@ -59,8 +91,7 @@ function toggleTools() {
   });
 }
 if (provider === 'claude') {
-  // The attachment trigger opens on ArrowDown, not on a click-only event.
-  el('tools').addEventListener('keydown', (event) => { if (event.key === 'ArrowDown') toggleTools(); });
+  el('tools').addEventListener('pointerdown', (event) => { if (event.button === 0 && event.isPrimary) toggleTools(); });
 } else el('tools')?.addEventListener('click', toggleTools);
 editor.addEventListener('paste', (event) => {
   state.paste++;
@@ -71,14 +102,18 @@ editor.addEventListener('paste', (event) => {
   queueMicrotask(() => {
     editor.innerText = scenario === 'changed-draft' && provider === 'gemini' ? text + '\n' + text
       : provider === 'chatgpt' ? editor.innerText + text : text;
+    if (provider === 'gemini') setTimeout(() => { el('send').disabled = false; }, 700);
   });
 });
 editor.addEventListener('beforeinput', () => state.beforeInput++);
 editor.addEventListener('input', (event) => {
   if (event.isTrusted) state.nativeInput++;
+  if (provider === 'gemini') setTimeout(() => { el('send').disabled = false; }, 700);
 });
 el('send').addEventListener('click', () => {
-  state.sent.push({ text: editor.innerText, mode: state.mode });
+  const mention = editor.querySelector('[app-mention-name="deep-research"]');
+  const text = mention ? editor.innerText.slice(0, -mention.innerText.length).trimEnd() : editor.innerText;
+  state.sent.push({ text, mode: state.mode });
   editor.replaceChildren();
   el('research').insertAdjacentHTML('beforeend', '<button data-testid="stop-button" aria-label="Stop response">Stop</button>');
 });

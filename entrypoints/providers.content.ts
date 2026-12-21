@@ -182,11 +182,28 @@ function waitFor<T>(predicate: () => T | null, timeoutMs: number, signal = activ
   });
 }
 
-function openMenuWithArrow(element: HTMLElement, key: 'ArrowDown' | 'ArrowRight'): void {
+const MENU_KEY_CODES = { ArrowDown: 40, ArrowRight: 39, ArrowLeft: 37, Escape: 27, Enter: 13 } as const;
+
+function pressMenuKey(element: HTMLElement, key: keyof typeof MENU_KEY_CODES): void {
   element.focus();
   element.dispatchEvent(new KeyboardEvent('keydown', {
-    key, code: key, keyCode: key === 'ArrowDown' ? 40 : 39, bubbles: true, cancelable: true,
+    key, code: key, keyCode: MENU_KEY_CODES[key], bubbles: true, cancelable: true, composed: true,
   }));
+}
+
+async function openMenu<T>(trigger: HTMLElement, opened: () => T | null, signal: AbortSignal): Promise<void> {
+  if (trigger.getAttribute('aria-haspopup') === 'menu') {
+    // Some menu triggers open on pointerdown and suppress the subsequent click.
+    trigger.dispatchEvent(new PointerEvent('pointerdown', {
+      button: 0, buttons: 1, pointerType: 'mouse', isPrimary: true, bubbles: true, cancelable: true, composed: true,
+    }));
+    if (await waitFor(opened, 250, signal)) return;
+    signal.throwIfAborted();
+  }
+  trigger.click();
+  if (trigger.getAttribute('aria-haspopup') !== 'menu' || await waitFor(opened, 250, signal)) return;
+  signal.throwIfAborted();
+  pressMenuKey(trigger, 'ArrowDown');
 }
 
 async function findResearchControl(
@@ -203,21 +220,59 @@ async function findResearchControl(
   const confirmed = () => findElementMatch(selectors.modeConfirmed);
   if (entry && entry.element.getAttribute('aria-expanded') !== 'true' && !option() && !submenu()) {
     signal.throwIfAborted();
-    if (adapter.modeEntryActivation === 'arrow-down' && entry.element.getAttribute('aria-haspopup') === 'menu') {
-      openMenuWithArrow(entry.element, 'ArrowDown');
-    } else entry.element.click();
+    await openMenu(entry.element, () => option() ?? submenu() ?? (entry.element.getAttribute('aria-expanded') === 'true' ? entry : null), signal);
     record({ stage: 'modeEntry', outcome: 'opened', selectorIndex: entry.selectorIndex });
   }
   if (!entry && !option() && !submenu()) return { entry, choice: null, selected: null };
   let choice = await waitFor(() => confirmed() ?? option() ?? submenu(), timeoutMs, signal);
   signal.throwIfAborted();
   if (choice && choice.element === submenu()?.element) {
-    openMenuWithArrow(choice.element, 'ArrowRight');
+    pressMenuKey(choice.element, 'ArrowRight');
     record({ stage: 'modeSubmenu', outcome: 'opened', selectorIndex: choice.selectorIndex });
     choice = await waitFor(() => confirmed() ?? option(), timeoutMs, signal);
     signal.throwIfAborted();
   }
   return { entry, choice, selected: confirmed() };
+}
+
+async function selectChatGptInstant(signal: AbortSignal, record: RecordLaunchStep): Promise<boolean> {
+  const modelTrigger = () => findElement([{ kind: 'css', value: 'button[aria-label="Select ChatGPT model"][data-selected-reasoning-effort]' }]);
+  const model = modelTrigger();
+  if (!model || model.getAttribute('data-selected-reasoning-effort') === 'none') return false;
+  const powerSelector = '[role="menuitem"][data-reasoning-slider="true"]';
+  const power = () => findElement([{ kind: 'css', value: powerSelector }]);
+  const defaultModel = () => findElement([{ kind: 'aria', role: 'menuitemradio', name: 'Default' }]);
+  const instant = () => modelTrigger()?.getAttribute('data-selected-reasoning-effort') === 'none' ? model : null;
+  try {
+    await openMenu(model, power, signal);
+    const modelList = findElement([{ kind: 'css', value: '[role="menuitem"][data-model-picker-view-toggle="true"]' }]);
+    if (!defaultModel() && modelList) {
+      modelList.click();
+      record({ stage: 'modePrerequisite', outcome: 'opened' });
+    }
+    const choice = await waitFor(defaultModel, 1000, signal);
+    signal.throwIfAborted();
+    if (!choice) return false;
+    if (choice.getAttribute('aria-checked') !== 'true') {
+      pressMenuKey(choice, 'Enter');
+      const selected = await waitFor(() => defaultModel()?.getAttribute('aria-checked') === 'true' ? choice : null, 1000, signal);
+      signal.throwIfAborted();
+      if (!selected) return false;
+    }
+    const level = () => power()?.querySelector('[role="slider"]')?.getAttribute('aria-valuenow');
+    for (let attempt = 0; attempt < 5 && !instant(); attempt += 1) {
+      const control = power();
+      const previous = level();
+      if (!control || !previous || Number(previous) <= 0) break;
+      pressMenuKey(control, 'ArrowLeft');
+      await waitFor(() => instant() ?? (level() !== previous ? control : null), 500, signal);
+      signal.throwIfAborted();
+      if (level() === previous) break;
+    }
+    return !!instant();
+  } finally {
+    if (!signal.aborted && model.getAttribute('aria-expanded') === 'true') pressMenuKey(power() ?? model, 'Escape');
+  }
 }
 
 async function confirmResearchMode(
@@ -261,7 +316,15 @@ async function activateResearchMode(
     record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: initial.selectorIndex });
     return;
   }
-  const { entry, choice, selected } = await findResearchControl(adapter, signal, record, 3000);
+  let { entry, choice, selected } = await findResearchControl(adapter, signal, record, 3000);
+  if (adapter.id === 'chatgpt' && !choice && !selected && entry) {
+    if (entry.element.getAttribute('aria-expanded') === 'true') entry.element.click();
+    const instant = await selectChatGptInstant(signal, record);
+    record({ stage: 'modePrerequisite', outcome: instant ? 'confirmed' : 'missing' });
+    if (instant) {
+      ({ entry, choice, selected } = await findResearchControl(adapter, signal, record, 3000));
+    }
+  }
   if (selected) {
     record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: selected.selectorIndex });
     return;
@@ -323,6 +386,18 @@ async function prepareLaunch(
   const initialBlock = checkComposer(composer.element);
   if (initialBlock) return initialBlock;
 
+  const fillDraft = async () => {
+    if (!composer) {
+      record({ stage: 'draft', outcome: 'unavailable' });
+      return false;
+    }
+    return injectQuery(composer.element, adapter.composerKind, query,
+      (insertion, outcome) => record({ stage: 'draft', outcome, insertion }), adapter.draftInsertion);
+  };
+  const draftError = (): LaunchPreparation => ({ ready: false, status: 'manual_required', detail: mode.dryRun
+    ? 'Could not verify the draft.' : 'Could not verify the draft. Check it or replace it with the query before sending.' });
+  // ChatGPT inserts its research token into the editor at the draft's caret.
+  if (adapter.id === 'chatgpt' && !await fillDraft()) return draftError();
   if (!mode.dryRun) await mode.reportPhase('setting_mode');
   signal.throwIfAborted();
   const modeError = await activateResearchMode(adapter, signal, record);
@@ -331,9 +406,7 @@ async function prepareLaunch(
   composer = findElementMatch(selectors.composer);
   const draftBlock = composer && checkComposer(composer.element);
   if (draftBlock) return draftBlock;
-  if (!composer) record({ stage: 'draft', outcome: 'unavailable' });
-  const filled = composer && await injectQuery(composer.element, adapter.composerKind, query,
-    (insertion, outcome) => record({ stage: 'draft', outcome, insertion }), adapter.draftInsertion);
+  const filled = adapter.id === 'chatgpt' ? !!composer && draftMatches(composer.element, query) : await fillDraft();
   signal.throwIfAborted();
   if (modeError) {
     const detail = mode.dryRun
@@ -341,10 +414,9 @@ async function prepareLaunch(
       : filled ? modeError : `${modeError} Check the draft and paste the query if needed.`;
     return { ready: false, status: 'manual_required', detail };
   }
-  if (!composer || !filled) {
-    return { ready: false, status: 'manual_required', detail: mode.dryRun
-      ? 'Could not verify the draft.' : 'Could not verify the draft. Check it or replace it with the query before sending.' };
-  }
+  if (!composer || !filled) return draftError();
+  if (adapter.submitStrategy === 'button') await waitFor(() => findElementMatch(selectors.submitButton), 5000, signal);
+  signal.throwIfAborted();
   if (!(await confirmResearchMode(adapter, signal, record))) {
     record({ stage: 'modeConfirmed', outcome: 'cleared' });
     return { ready: false, status: 'manual_required', detail: 'Deep research mode was cleared during setup. Select it before sending.' };
@@ -355,13 +427,13 @@ async function prepareLaunch(
     return { ready: false, status: 'manual_required', detail: 'The draft changed during the research mode check.' };
   }
   if (adapter.submitStrategy === 'enter') return { ready: true, composer: composer.element };
-  const submit = findElementMatch(selectors.submitButton);
-  record({ stage: 'submitButton', outcome: submit ? 'found' : 'missing', selectorIndex: submit?.selectorIndex });
-  if (!submit) {
+  const verifiedSubmit = findElementMatch(selectors.submitButton);
+  record({ stage: 'submitButton', outcome: verifiedSubmit ? 'found' : 'missing', selectorIndex: verifiedSubmit?.selectorIndex });
+  if (!verifiedSubmit) {
     return { ready: false, status: 'manual_required', detail: mode.dryRun
       ? 'The Send control was unavailable.' : 'The send control was unavailable. Send the pre-filled query manually.' };
   }
-  return { ready: true, composer: composer.element, submit: submit.element };
+  return { ready: true, composer: composer.element, submit: verifiedSubmit.element };
 }
 
 async function checkLaunch(adapter: ProviderAdapter, invalidated: AbortSignal): Promise<LaunchCheckResult & { steps: LaunchStep[] }> {
