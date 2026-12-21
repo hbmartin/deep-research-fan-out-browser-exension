@@ -5,7 +5,7 @@ import { isChatGptPlanUrl } from './chatgpt-plan';
 import { db, queueFailure, acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, CaptureJobReviewRequiredError, captureId, captureJobIsEligible, clearCaptureRecovery, commitCaptureJob, deleteJob, discardBlockedCaptureJob, getCapture, getJob, getRedirect, getRun, inspectCaptureJob, inspectCaptureRecovery, isUsableCaptureJobReport, listPausedCaptureJobIds, listRuns, MAX_CAPTURE_ATTEMPTS, nextCaptureJob, normalizeCaptureRecovery, orphanCaptureJob, ORPHAN_JOB_RETENTION_MS, pruneExpiredRedirects, putJob, putRedirect, putRun, scheduleCaptureRecovery, type CaptureJobCursor, type CaptureRecoveryInspection, type CaptureRecoveryNormalization } from './db';
 import { NAVIGATION_DEFERRAL_MS } from './durations';
 import { grokExpertQuery, LAUNCH_CHECK_TIMEOUT_MS, MAX_LAUNCH_STEPS, MODEL_RESTORE_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep } from './launch-trace';
-import type { ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot, RuntimeErrorCode, RuntimeRequest, RuntimeResponse } from './messages';
+import type { BackgroundEvent, ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot, RuntimeErrorCode, RuntimeRequest, RuntimeResponse } from './messages';
 import { createPlatform, handleOffscreenResponse, sendTabEvent, type BrowserPlatform } from './platform';
 import { errorKind, readDiagnostics, trace, traceLaunch } from './diagnostics';
 import { createSaveQueue } from './save-queue';
@@ -637,8 +637,10 @@ function validateCurrentResponseSnapshot(value: unknown): CurrentResponseSnapsho
     || (candidate.activeRunId !== undefined && typeof candidate.activeRunId !== 'string')
     || (candidate.conversationKey !== undefined && typeof candidate.conversationKey !== 'string')
     || typeof candidate.domMarkdown !== 'string' || (!candidate.domMarkdown.trim()
-      && !(candidate.provider === 'chatgpt' && typeof candidate.reportFrameUrl === 'string' && isChatGptPlanUrl(candidate.reportFrameUrl)))
-    || !Array.isArray(candidate.domCitations)) {
+      && !(candidate.provider === 'chatgpt' && candidate.reportFrame))
+    || !Array.isArray(candidate.domCitations)
+    || (candidate.sourceWarnings !== undefined && (!Array.isArray(candidate.sourceWarnings)
+      || !candidate.sourceWarnings.every((warning) => typeof warning === 'string')))) {
     throw new Error('Provider returned an invalid response snapshot.');
   }
   const optionalString = (value: unknown) => value === undefined || typeof value === 'string';
@@ -662,8 +664,9 @@ function validateCurrentResponseSnapshot(value: unknown): CurrentResponseSnapsho
     conversationKey: candidate.conversationKey,
     domMarkdown: candidate.domMarkdown,
     domCitations: candidate.domCitations,
-    reportFrameUrl: candidate.provider === 'chatgpt' && typeof candidate.reportFrameUrl === 'string'
-      && isChatGptPlanUrl(candidate.reportFrameUrl) ? candidate.reportFrameUrl : undefined,
+    sourceWarnings: candidate.sourceWarnings,
+    reportFrame: candidate.provider === 'chatgpt' && candidate.reportFrame
+      ? { token: typeof candidate.reportFrame.token === 'string' ? candidate.reportFrame.token : undefined } : undefined,
   };
 }
 
@@ -726,23 +729,30 @@ async function readCurrentResponse(tabId: number, provider: ProviderId, expected
   }
   await ensureContentReceiver(tabId, provider);
   const operationConversationKey = operationPage.kind === 'conversation' ? operationPage.key : undefined;
-  let snapshot = validateCurrentResponseSnapshot(await sendTabEvent(tabId, {
-    type: 'capture:dom-current', provider, runId: expected?.runId, conversationKey: operationConversationKey,
-  }));
-  assertCurrentResponseIdentity(snapshot, provider, operationPage, expected);
+  const readSnapshot = async () => {
+    const response = validateCurrentResponseSnapshot(await sendTabEvent(tabId, {
+      type: 'capture:dom-current', provider, runId: expected?.runId, conversationKey: operationConversationKey,
+    }));
+    assertCurrentResponseIdentity(response, provider, operationPage, expected);
+    return response;
+  };
+  let snapshot = await readSnapshot();
   let title = tab.title;
-  if (snapshot.reportFrameUrl) {
-    const frameUrl = snapshot.reportFrameUrl;
-    const readFrame = () => sendTabEvent(tabId, { type: 'chatgpt:read-plan-report', frameUrl });
-    let report = await readFrame().catch(() => undefined);
-    if (report === undefined) {
-      await injectContentScript(tabId, 'chatgpt-plan', true).catch(() => undefined);
-      report = await readFrame().catch(() => undefined);
+  if (snapshot.reportFrame && !snapshot.reportFrame.token) {
+    // A card that loaded before the extension did has no script to answer for it.
+    await injectContentScript(tabId, 'chatgpt-plan', true).catch(() => undefined);
+    snapshot = await readSnapshot();
+  }
+  if (snapshot.reportFrame) {
+    const { token } = snapshot.reportFrame;
+    const report = token ? await sendTabEvent(tabId, { type: 'chatgpt:read-plan-report', token }, true).catch(() => undefined) : undefined;
+    if (report === undefined) throw new Error('The ChatGPT research card did not respond. Reload its tab and export again.');
+    if (!report || typeof report !== 'object') {
+      throw new Error('ChatGPT has not finished this research report. Export it when the report is complete.');
     }
-    if (!report || typeof report !== 'object') throw new Error('Open the completed ChatGPT research report before exporting.');
-    const payload = report as { title?: unknown; domMarkdown?: unknown; domCitations?: unknown };
-    snapshot = validateCurrentResponseSnapshot({ ...snapshot, reportFrameUrl: undefined,
-      domMarkdown: payload.domMarkdown, domCitations: payload.domCitations });
+    const payload = report as { title?: unknown; domMarkdown?: unknown; domCitations?: unknown; sourceWarnings?: unknown };
+    snapshot = validateCurrentResponseSnapshot({ ...snapshot, reportFrame: undefined, domMarkdown: payload.domMarkdown,
+      domCitations: payload.domCitations, sourceWarnings: payload.sourceWarnings });
     if (typeof payload.title === 'string' && payload.title.trim()) title = payload.title;
   }
   const resolved = await resolveCitationUrls(provider, snapshot.domCitations);
@@ -754,7 +764,7 @@ async function readCurrentResponse(tabId: number, provider: ProviderId, expected
       throw new CoordinatorRequestError('Provider tab changed before the response could be exported.', 'conversation_mismatch');
     }
   };
-  return { title, markdown: buildCurrentResponseCopy(reconciled.markdown, reconciled.citations), confirmPage };
+  return { title, markdown: buildCurrentResponseCopy(reconciled.markdown, reconciled.citations, snapshot.sourceWarnings), confirmPage };
 }
 
 async function copyCurrentResponse(tabId: number, provider: ProviderId, expected?: ExpectedCurrentResponse): Promise<void> {
@@ -987,6 +997,8 @@ async function persistCaptureJob(
     urlsResolved,
     urlsUnresolved,
     metadataDegraded: metadataDegraded || undefined,
+    verifiedDom: job.domOnly,
+    sourceWarnings: job.sourceWarnings,
     title: job.title,
     researchTrail,
   };
@@ -1475,6 +1487,7 @@ async function queueCapture(
         title: request.title,
         copyControlObserved: request.copyControlObserved,
         domOnly: request.domOnly === true ? true : undefined,
+        sourceWarnings: request.sourceWarnings?.length ? request.sourceWarnings : undefined,
       };
       // The DB validator fills the tab ID from the same run version it commits.
       return acceptCaptureJob(job, (storedRun) => {
@@ -1871,32 +1884,42 @@ async function interruptRemovedTab(tabId: number): Promise<void> {
   if (changed) await broadcastRuns();
 }
 
-async function resolveChatGptPlanSender(sender: Browser.runtime.MessageSender) {
+/** Finds the run that owns a research card. `waiting` covers states that can still clear. */
+async function resolveChatGptCard(sender: Browser.runtime.MessageSender) {
   const tabId = sender.tab?.id;
-  const url = sender.tab?.url;
-  const frameUrl = sender.url;
-  if (tabId === undefined || !url || !sender.frameId || !frameUrl || !isChatGptPlanUrl(frameUrl)
-    || (sender.documentLifecycle && sender.documentLifecycle !== 'active')) return;
-  const page = classifyProviderPage(url, 'chatgpt');
-  if (page.kind !== 'conversation') return;
+  const { frameId } = sender;
+  if (tabId === undefined || !frameId || !isChatGptPlanUrl(sender.url)) return 'denied';
   const sessionId = await getBrowserSessionId();
   const run = (await listRuns()).find((item) => item.browserSessionId === sessionId && item.providerRuns.chatgpt?.tabId === tabId);
-  if (run) return { run, tabId, conversationKey: page.key, frameUrl };
+  const provider = run?.providerRuns.chatgpt;
+  if (!run || !provider || isTerminalProviderStatus(provider.status)) return 'denied';
+  const page = classifyProviderPage(sender.tab?.url ?? '', 'chatgpt');
+  if (page.kind !== 'conversation' || (sender.documentLifecycle && sender.documentLifecycle !== 'active')
+    || (provider.conversationKey && !conversationKeysMatch(provider.conversationKey, page.key, 'chatgpt'))) return 'waiting';
+  return { run, provider, tabId, frameId, conversationKey: page.key };
+}
+
+type OwnedChatGptCard = Exclude<Awaited<ReturnType<typeof resolveChatGptCard>>, string>;
+
+/** Cards share one address, so the page names its latest card and that card must recognize the name. */
+async function isLatestChatGptCard({ run, tabId, frameId, conversationKey }: OwnedChatGptCard): Promise<boolean> {
+  const ask = (event: BackgroundEvent, target: number): Promise<unknown> => (
+    browser.tabs.sendMessage(tabId, event, { frameId: target }).catch(() => undefined));
+  const token = await ask({ type: 'chatgpt:check-plan-owner', runId: run.id, conversationKey }, 0);
+  return typeof token === 'string' && await ask({ type: 'chatgpt:confirm-card', token }, frameId) === true;
 }
 
 async function authorizeChatGptPlanStart(sender: Browser.runtime.MessageSender): Promise<'start' | 'waiting' | 'denied'> {
-  const owner = await resolveChatGptPlanSender(sender);
-  if (!owner || owner.run.providerRuns.chatgpt?.chatgptPlanStartAuthorized) return 'denied';
-  const { run, tabId, conversationKey } = owner;
-  const owned = await browser.tabs.sendMessage(tabId, {
-    type: 'chatgpt:check-plan-owner', runId: run.id, conversationKey,
-  }, { frameId: 0 }).catch(() => false);
-  if (owned !== true) return 'waiting';
+  const card = await resolveChatGptCard(sender);
+  if (typeof card === 'string') return card;
+  if (card.provider.chatgptPlanStartAuthorized) return 'denied';
+  if (!await isLatestChatGptCard(card)) return 'waiting';
+  const { run, tabId, conversationKey } = card;
   const { value } = await mutateStoredRun<'start' | 'waiting' | 'denied'>(run.id, (current) => {
     const provider = current.providerRuns.chatgpt;
-    if (!provider || provider.tabId !== tabId || provider.chatgptPlanStartAuthorized || provider.detachedAt !== undefined
-      || !['submitting', 'researching', 'awaiting_user'].includes(provider.status)) return 'denied';
-    if (provider.conversationKey && !conversationKeysMatch(provider.conversationKey, conversationKey, 'chatgpt')) return 'denied';
+    if (!provider || provider.tabId !== tabId || provider.chatgptPlanStartAuthorized || isTerminalProviderStatus(provider.status)) return 'denied';
+    if (provider.detachedAt !== undefined || !['submitting', 'researching', 'awaiting_user'].includes(provider.status)
+      || (provider.conversationKey && !conversationKeysMatch(provider.conversationKey, conversationKey, 'chatgpt'))) return 'waiting';
     provider.conversationKey = conversationKey;
     provider.chatgptPlanStartAuthorized = true;
     if (provider.status === 'submitting' || provider.status === 'awaiting_user') {
@@ -1912,22 +1935,16 @@ async function authorizeChatGptPlanStart(sender: Browser.runtime.MessageSender):
 }
 
 async function checkChatGptReportOwner(sender: Browser.runtime.MessageSender) {
-  const owner = await resolveChatGptPlanSender(sender);
-  if (!owner) return { status: 'denied' } as const;
-  const { run, tabId, conversationKey, frameUrl } = owner;
-  const provider = run.providerRuns.chatgpt!;
+  const card = await resolveChatGptCard(sender);
+  if (typeof card === 'string') return { status: card } as const;
+  const { provider, tabId, conversationKey } = card;
+  if (provider.status === 'capturing') return { status: 'accepted' } as const;
   if (provider.detachedAt !== undefined || isSetupProviderStatus(provider.status)
-    || (provider.conversationKey && !conversationKeysMatch(provider.conversationKey, conversationKey, 'chatgpt'))) return { status: 'denied' } as const;
-  if (provider.status === 'complete' || provider.status === 'capturing') return { status: 'accepted' } as const;
-  if (isTerminalProviderStatus(provider.status)) return { status: 'denied' } as const;
-  if (provider.status === 'manual_required' && provider.submittedAt === undefined) return { status: 'waiting' } as const;
-  const owned = await browser.tabs.sendMessage(tabId, {
-    type: 'chatgpt:check-plan-owner', runId: run.id, conversationKey, reportFrameUrl: frameUrl,
-  }, { frameId: 0 }).catch(() => false);
-  if (owned !== true) return { status: 'waiting' } as const;
+    || (provider.status === 'manual_required' && provider.submittedAt === undefined)
+    || !await isLatestChatGptCard(card)) return { status: 'waiting' } as const;
   const tab = await browser.tabs.get(tabId).catch(() => undefined);
-  if (!tab?.url || !conversationKeysMatch(tab.url, conversationKey, 'chatgpt')) return { status: 'denied' } as const;
-  return { status: 'ready', tab, run, provider, conversationKey } as const;
+  if (!tab?.url || !conversationKeysMatch(tab.url, conversationKey, 'chatgpt')) return { status: 'waiting' } as const;
+  return { ...card, status: 'ready', tab } as const;
 }
 
 async function captureChatGptPlanReport(
@@ -1946,11 +1963,8 @@ async function captureChatGptPlanReport(
     await queueCapture({ ...report, type: 'content:capture', runId: run.id, provider: 'chatgpt', conversationKey, domOnly: true }, verifiedSender);
     return 'accepted';
   } catch (error) {
-    if (error instanceof CoordinatorRequestError) {
-      if (error.code === 'invalid_transition') return 'waiting';
-      return 'denied';
-    }
-    throw error;
+    if (!(error instanceof CoordinatorRequestError)) throw error;
+    return ['provider_terminal', 'run_not_found', 'capture_review_required'].includes(error.code) ? 'denied' : 'waiting';
   }
 }
 

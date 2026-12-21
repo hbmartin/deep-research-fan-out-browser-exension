@@ -1,6 +1,6 @@
 import { ADAPTERS, classifyProviderPage, conversationKeysMatch, GROK_EXPERT_OPTION, GROK_EXPERT_SELECTED, GROK_MODEL_PICKER, GROK_STOP_CONTROL, normalizeConversationKey, providerFromLocation, type ProviderAdapter, type ProviderPageIdentity, type SelectorChain } from '@/src/adapters';
 import { tokenContainment } from '@/src/citations';
-import { isChatGptPlanUrl } from '@/src/chatgpt-plan';
+import { identifyChatGptCard, isChatGptPlanUrl } from '@/src/chatgpt-plan';
 import { contentToMarkdown, createFinalResponseBaseline, createResponseSnapshot, domCitationCount, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, normalizeActivityText, responseFingerprint, shouldOpenSourceToggle, sourceLinkInventory, sourceToggleState, type FinalResponseBaseline, type ResponseSnapshot, type StableResponseCandidate } from '@/src/dom-capture';
 import { ContentMessageError, sendContentMessage } from '@/src/content-messaging';
 import { PROGRESS_TRAILING_DURATION } from '@/src/durations';
@@ -678,13 +678,13 @@ async function automate(run: ActiveRun, record: RecordLaunchStep): Promise<void>
     return;
   }
   const { composer, submit } = preparation;
-  const existingChatGptPlan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : null;
+  const existingChatGptPlan = adapter.id === 'chatgpt' ? latestChatGptCard() : null;
   run.submissionAttempted = true;
   record({ stage: 'result', outcome: 'ready_to_send' });
   if (submit) submit.click();
   else submitWithEnter(composer);
   const submitted = await waitFor(() => {
-    const chatgptPlan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : null;
+    const chatgptPlan = adapter.id === 'chatgpt' ? latestChatGptCard() : null;
     if (chatgptPlan && chatgptPlan !== existingChatGptPlan) return composer;
     const editor = composer.isConnected ? composer
       : findElement([...adapter.selectors.composer, ...adapter.selectors.composerFallback ?? []]);
@@ -802,12 +802,16 @@ async function currentResponseSnapshot(
     }
   }
   const identity = { provider: adapter.id, activeRunId: active?.id, conversationKey: currentConversationKey };
-  if (adapter.id === 'chatgpt') {
-    const frames = chatGptPlanFrames();
-    if (frames.length > 1) throw new Error('Close duplicate ChatGPT research viewers before exporting.');
-    if (frames[0]) return { ...identity, pageUrl: location.href, domMarkdown: '', domCitations: [], reportFrameUrl: frames[0].src };
-  }
   const root = candidateResponseRoots(adapter).at(-1);
+  if (adapter.id === 'chatgpt') {
+    const card = latestChatGptCard();
+    // A message after the research card is a newer response than its report.
+    const answered = card && root && normalizeActivityText(root.textContent ?? '')
+      && card.compareDocumentPosition(root) & Node.DOCUMENT_POSITION_FOLLOWING;
+    if (card && !answered) {
+      return { ...identity, pageUrl: location.href, domMarkdown: '', domCitations: [], reportFrame: { token: await identifyChatGptCard(card) } };
+    }
+  }
   if (!root) throw new Error(`No ${adapter.label} response is available to copy.`);
   const signal = AbortSignal.timeout(6500);
   const report = adapter.id === 'claude' ? await claudeArtifactReport(root, signal)
@@ -851,13 +855,10 @@ function isModalBlockedControl(control: HTMLElement, root: HTMLElement): boolean
     && Array.from(obscuringAncestors(control)).some((ancestor) => rootObscurers.has(ancestor));
 }
 
-function chatGptPlanFrames(): HTMLIFrameElement[] {
+function latestChatGptCard(): HTMLIFrameElement | null {
   return findAll([{ kind: 'css', value: 'iframe[title="Deep research" i]' }])
-    .filter((frame): frame is HTMLIFrameElement => frame.tagName === 'IFRAME' && isChatGptPlanUrl((frame as HTMLIFrameElement).src));
-}
-
-function findChatGptPlanFrame(): HTMLIFrameElement | null {
-  return chatGptPlanFrames()[0] ?? null;
+    .filter((frame): frame is HTMLIFrameElement => frame.tagName === 'IFRAME' && isChatGptPlanUrl((frame as HTMLIFrameElement).src))
+    .at(-1) ?? null;
 }
 
 function isClaudeReportComplete(root?: HTMLElement | null): boolean {
@@ -1251,6 +1252,13 @@ function inspectPage(): void {
     return;
   }
   active.navigationReported = false;
+  if (adapter.id === 'chatgpt' && active.status === 'manual_required' && active.submittedAt === undefined
+    && pageIdentity.kind === 'conversation' && latestChatGptCard()) {
+    // The query was sent by hand after setup stopped, so the card belongs to this run.
+    active.submissionAttempted = true;
+    reportEventually('researching', undefined, now);
+    return;
+  }
 
   const candidateRoots = candidateResponseRoots(adapter);
   const finalRoots = completedResponseRootsForCandidates(adapter, candidateRoots);
@@ -1577,7 +1585,7 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
   const existingRoots = completedResponseRootsForCandidates(adapter, existingCandidates);
   const latestExistingResponse = existingCandidates.at(-1) ?? null;
   const streaming = findStreamingIndicator(adapter, latestExistingResponse);
-  const plan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
+  const plan = adapter.id === 'chatgpt' ? latestChatGptCard() : adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
   const setup = isSetupProviderStatus(event.status);
   // Whatever this chat already holds belongs to the run, so only its new-chat page needs a baseline.
   const chatAlreadyStarted = setup && !event.resumeOnly && classifyProviderPage(location.href, adapter.id).kind === 'conversation';
@@ -1660,12 +1668,12 @@ export default defineContentScript({
         return checkLaunch(ADAPTERS[provider], invalidated.signal, message.useExistingDraft);
       }
       if (message.type === 'chatgpt:check-plan-owner' && provider === 'chatgpt') {
-        if (!active || active.id !== message.runId || active.stopped || active.captureSent || !active.submissionAttempted) return false;
+        if (!active || active.id !== message.runId || active.stopped || active.captureSent || !active.submissionAttempted) return undefined;
         const page = observeConversation(active);
         if (page.kind !== 'conversation' || !conversationKeysMatch(active.conversationKey, page.key, provider)
-          || !conversationKeysMatch(page.key, message.conversationKey, provider)) return false;
-        if (message.reportFrameUrl === undefined) return !!findChatGptPlanFrame();
-        return chatGptPlanFrames().filter((frame) => frame.src === message.reportFrameUrl).length === 1;
+          || !conversationKeysMatch(page.key, message.conversationKey, provider)) return undefined;
+        const card = latestChatGptCard();
+        return card ? identifyChatGptCard(card) : undefined;
       }
       if (message.type === 'content:start' && message.provider === provider) {
         const attachment = start(message).catch((error) => console.error('Provider startup could not finish.', error));

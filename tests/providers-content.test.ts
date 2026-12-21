@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ADAPTERS, type SelectorChain } from '../src/adapters';
+import { CHATGPT_PLAN_ORIGIN } from '../src/chatgpt-plan';
 import type { BackgroundEvent, RuntimeRequest } from '../src/messages';
 import copyFeedback from './fixtures/chatgpt-copy-feedback.json';
 import { canTransition } from '../src/state';
@@ -1236,5 +1237,79 @@ describe('capture cancellation and setup exceptions', () => {
     const resumed = messages.find((message) => message.type === 'content:state' && message.status === 'researching');
     expect(resumed).toMatchObject({submittedAt:expect.any(Number)});
     expect((resumed as Extract<RuntimeRequest,{type:'content:state'}>).submittedAt).toBeGreaterThanOrEqual(resumedAt);
+  });
+});
+
+describe('ChatGPT research cards', () => {
+  /** Adds a card whose frame script confirms its token, unless it has no script. */
+  function addCard(hasScript = true) {
+    const card = document.createElement('iframe');
+    Object.defineProperty(card, 'src', { value: `${CHATGPT_PLAN_ORIGIN}/?app=skybridge` });
+    card.title = 'Deep research';
+    card.style.position = 'fixed';
+    const tokens: string[] = [];
+    const frame = { postMessage: vi.fn((message: { token: string }, origin: string) => {
+      expect(origin).toBe(CHATGPT_PLAN_ORIGIN);
+      tokens.push(message.token);
+      if (!hasScript) return;
+      const event = new MessageEvent('message', { origin, data: { type: 'deep-research-fan-out:card-identified', token: message.token } });
+      Object.defineProperty(event, 'source', { value: frame });
+      queueMicrotask(() => window.dispatchEvent(event));
+    }) };
+    Object.defineProperty(card, 'contentWindow', { value: frame });
+    document.body.append(card);
+    return tokens;
+  }
+  const readCurrent = async () => {
+    const response = listener({ type: 'capture:dom-current', provider: 'chatgpt' });
+    await vi.advanceTimersByTimeAsync(500);
+    return response;
+  };
+  const checkOwner = async () => {
+    const owner = listener({ type: 'chatgpt:check-plan-owner', runId: 'review-run', conversationKey: 'https://chatgpt.com/c/review' });
+    await vi.advanceTimersByTimeAsync(500);
+    return owner;
+  };
+
+  it('names the latest of several cards that share an address', async () => {
+    answer('A short introduction to the research.');
+    const older = addCard();
+    const latest = addCard();
+    const response = await readCurrent();
+    expect(older).toEqual([]);
+    expect(latest).toHaveLength(1);
+    expect(response).toMatchObject({ domMarkdown: '', reportFrame: { token: latest[0] } });
+
+    await resume('researching');
+    await expect(checkOwner()).resolves.toBe(latest[0]);
+    await expect(readCurrent()).resolves.toMatchObject({ reportFrame: { token: latest[0] } });
+  });
+
+  it('reports a card whose script does not answer', async () => {
+    addCard(false);
+    await expect(readCurrent()).resolves.toMatchObject({ reportFrame: { token: undefined } });
+  });
+
+  it('exports an answer that came after the research card', async () => {
+    const tokens = addCard();
+    document.body.insertAdjacentHTML('beforeend', '<div style="position:fixed" data-message-author-role="assistant"><p>A follow-up answer about the report.</p></div>');
+    await expect(readCurrent()).resolves.toMatchObject({ domMarkdown: 'A follow-up answer about the report.' });
+    expect(tokens).toEqual([]);
+  });
+
+  it('follows a query that was sent by hand after setup stopped', async () => {
+    storedStatus = 'setting_mode';
+    vi.stubGlobal('location', new URL('https://chatgpt.com/'));
+    await listener({ type: 'content:start', runId: 'review-run', provider: 'chatgpt', query: 'Research topic', appendString: '',
+      geminiAutoApprove: true, completionDebounceMs: 3000, resumeOnly: false, status: 'setting_mode' });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(storedStatus).toBe('manual_required');
+    await expect(checkOwner()).resolves.toBeUndefined();
+
+    vi.stubGlobal('location', new URL('https://chatgpt.com/c/review'));
+    const tokens = addCard();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(storedStatus).toBe('researching');
+    await expect(checkOwner()).resolves.toBe(tokens[0]);
   });
 });

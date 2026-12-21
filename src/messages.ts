@@ -10,7 +10,8 @@ export interface CurrentResponseSnapshot {
   domMarkdown: string;
   domCitations: DomCitation[];
   sourceWarnings?: string[];
-  reportFrameUrl?: string;
+  /** The latest research card holds the current response. Without a token, its script did not answer. */
+  reportFrame?: { token?: string };
 }
 
 export type RuntimeErrorCode = 'provider_terminal' | 'invalid_transition' | 'run_not_found'
@@ -75,9 +76,10 @@ export type BackgroundEvent = { type: 'runs:changed'; runs: Run[] } | {
   captureAccepted?: boolean;
 } | { type: 'content:ping'; provider: ProviderId }
   | { type: 'content:check-launch'; provider: ProviderId; useExistingDraft?: boolean }
-  | { type: 'chatgpt:check-plan-owner'; runId: RunId; conversationKey: string; reportFrameUrl?: string }
+  | { type: 'chatgpt:check-plan-owner'; runId: RunId; conversationKey: string }
+  | { type: 'chatgpt:confirm-card'; token: string }
   | { type: 'capture:dom-current'; provider: ProviderId; runId?: RunId; conversationKey?: string }
-  | { type: 'chatgpt:read-plan-report'; frameUrl: string }
+  | { type: 'chatgpt:read-plan-report'; token: string }
   | { type: 'capture:copy-now'; jobId: string; conversationKey?: string; expiresAt: number }
   | { type: 'content:stop'; runId: RunId };
 
