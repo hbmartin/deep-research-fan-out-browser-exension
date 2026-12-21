@@ -89,7 +89,7 @@ function providerTabs(browser) {
 async function readFixture(tab) {
   return tab.evaluate(() => ({
     ...window.fixtureState,
-    draft: document.getElementById('prompt-textarea').innerText.trim(),
+    draft: document.getElementById('prompt-textarea').innerText.replace(/\s+Deep research$/, '').trim(),
   }));
 }
 
@@ -123,9 +123,12 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
     assert.equal(state.paste, provider === 'chatgpt' ? 0 : 1);
     assert.equal(state.voice, 0);
     assert.equal(trace.at(-1).launch.outcome, 'dry_run_ready');
+    if (provider === 'chatgpt') {
+      assert.ok(trace.some((event) => event.launch.stage === 'modePrerequisite' && event.launch.outcome === 'confirmed'));
+    }
     if (provider === 'gemini') {
       assert.ok(trace.some((event) => event.launch.stage === 'modeSubmenu' && event.launch.outcome === 'opened'));
-      assert.ok(trace.some((event) => event.launch.stage === 'modeOption' && event.launch.outcome === 'confirmed'));
+      assert.ok(trace.some((event) => event.launch.stage === 'modeConfirmed' && event.launch.selector));
       assert.ok(trace.some((event) => event.launch.insertion === 'native' && event.launch.outcome === 'matched'));
     } else assert.ok(trace.some((event) => event.launch.stage === 'modeConfirmed' && event.launch.selector));
   }
@@ -183,6 +186,18 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
   assert.equal(snapshot.version, version);
   assert.match(snapshot.browserEngine, /^Chromium\//);
   assert.equal(snapshot.pending.saves, 0);
+
+  for (const tab of providerTabs(browser).values()) await tab.close();
+  useScenario('supported');
+  await editor.fill(query);
+  await panel.getByRole('button', { name: 'Run deep research', exact: true }).click();
+  const tabDeadline = Date.now() + 5000;
+  while (providerTabs(browser).size < providers.size && Date.now() < tabDeadline) await delay(100);
+  assert.equal(providerTabs(browser).size, providers.size);
+  for (const [provider, tab] of providerTabs(browser)) {
+    await tab.getByRole('button', { name: 'Stop response' }).waitFor();
+    assert.deepEqual((await readFixture(tab)).sent, [{ text: query, mode: true }], provider);
+  }
   const exported = JSON.stringify(snapshot);
   for (const privateText of [sample.split('\n')[0], query.split('\n')[0], 'Existing draft from the account.', 'https://']) {
     assert.ok(!exported.includes(privateText), `Diagnostics retained private data matching ${privateText}`);

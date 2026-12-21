@@ -1,5 +1,7 @@
 import type { DraftOutcome, InsertionMethod } from './launch-trace';
 
+export const CHATGPT_RESEARCH_MENTION = '[contenteditable="false"][app-mention-name="deep-research"][app-mention-path="app://connector_openai_deep_research"]';
+
 function normalized(value: string): string {
   return value
     .replace(/\r\n?/g, '\n')
@@ -11,7 +13,20 @@ function normalized(value: string): string {
 
 function currentText(element: HTMLElement): string {
   if (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement) return element.value;
-  return element.innerText || element.textContent || '';
+  const text = element.innerText || element.textContent || '';
+  const mention = trailingResearchMention(element);
+  const label = mention?.innerText.trim();
+  return label && text.trimEnd().endsWith(label) ? text.trimEnd().slice(0, -label.length) : text;
+}
+
+function trailingResearchMention(element: HTMLElement): HTMLElement | null {
+  const mentions = element.querySelectorAll<HTMLElement>(CHATGPT_RESEARCH_MENTION);
+  if (mentions.length !== 1) return null;
+  const mention = mentions[0]!;
+  const after = document.createRange();
+  after.selectNodeContents(element);
+  after.setStartAfter(mention);
+  return after.toString().trim() ? null : mention;
 }
 
 export function draftMatches(element: HTMLElement, text: string): boolean {
@@ -119,6 +134,8 @@ function selectComposer(element: HTMLElement): boolean {
   if (!selection || document.activeElement !== element) return false;
   const range = document.createRange();
   range.selectNodeContents(element);
+  const mention = trailingResearchMention(element);
+  if (mention) range.setEndBefore(mention);
   selection.removeAllRanges();
   selection.addRange(range);
   return true;
