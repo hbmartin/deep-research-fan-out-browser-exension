@@ -125,3 +125,55 @@ describe('Claude current-response selection', () => {
     expect(result?.domMarkdown).not.toMatch(/brief chat summary|Unrelated report|Toolbar markup/);
   });
 });
+
+describe('Claude report panel', () => {
+  function finishedResearch(open: () => void) {
+    document.body.innerHTML = `
+      <div style="position:fixed" data-testid="assistant-message" data-is-streaming="false">
+        <button style="position:fixed" data-cds="CardLink" aria-label="Research complete, 12 sources.">Research complete</button>
+        <p>A brief chat summary of the finished research.</p>
+        <span style="position:fixed" role="button" data-testid="artifact-card-open" aria-label="View Report">Report</span>
+        <div role="toolbar" data-testid="message-actions"><button style="position:fixed" data-testid="action-bar-copy" aria-label="Copy">Copy</button></div>
+      </div>`;
+    const click = vi.fn(open);
+    document.querySelector('[data-testid="artifact-card-open"]')!.addEventListener('click', click);
+    return click;
+  }
+  const panel = () => document.body.insertAdjacentHTML('beforeend', `<div role="region" aria-label="Artifact panel: Report">
+    <div role="group" aria-label="Report"><div class="standard-markdown"><h1>Report</h1><p>The first findings are ready.</p></div></div></div>`);
+  const monitor = () => listener({
+    type: 'content:start', runId: 'claude-run', provider: 'claude', query: 'Research topic', appendString: '',
+    geminiAutoApprove: true, completionDebounceMs: 3000, resumeOnly: true, status: 'researching',
+    conversationKey: 'https://claude.ai/chat/review',
+  });
+  const captures = () => messages.filter((message) => message.type === 'content:capture');
+
+  it('waits for a panel that is still filling in', async () => {
+    finishedResearch(() => {
+      panel();
+      for (const [index, delay] of [600, 1200].entries()) {
+        setTimeout(() => document.querySelector('.standard-markdown')!.insertAdjacentHTML('beforeend', `<p>Late section ${index + 1}.</p>`), delay);
+      }
+    });
+    await monitor();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(captures()).toHaveLength(1);
+    expect(captures()[0]).toMatchObject({ domOnly: true, domMarkdown: expect.stringContaining('Late section 2.') });
+    expect(captures()[0]).not.toHaveProperty('sourceWarnings');
+  });
+
+  it('saves the conversation response with a warning after the panel fails to open three times', async () => {
+    const open = finishedResearch(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await monitor();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(captures()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(open).toHaveBeenCalledTimes(3);
+    expect(captures()).toEqual([expect.objectContaining({
+      domMarkdown: expect.stringContaining('A brief chat summary'), copyControlObserved: true,
+      sourceWarnings: [expect.stringContaining('Claude’s full report did not open')],
+    })]);
+    expect(captures()[0]).not.toHaveProperty('domOnly');
+  });
+});

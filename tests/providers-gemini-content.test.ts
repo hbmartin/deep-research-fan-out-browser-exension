@@ -506,3 +506,58 @@ describe('Gemini plan timeout recovery', () => {
     expect(messages.filter((message) => message.type === 'content:state' && message.reason === 'research_timeout')).toHaveLength(0);
   });
 });
+
+describe('Gemini report panel', () => {
+  const answerWithCard = (id: string) => `<model-response style="position:fixed"><p>Your report is ready.</p>
+    <immersive-entry-chip><gem-processing-card id="${id}" class="completed"><span class="card-title">Shared title</span></gem-processing-card></immersive-entry-chip></model-response>`;
+  const panel = (text: string, sources: string) => {
+    document.querySelector('deep-research-immersive-panel')?.remove();
+    document.body.insertAdjacentHTML('beforeend', `<deep-research-immersive-panel><h2>Shared title</h2>
+      <div id="extended-response-markdown-content" aria-busy="false"><h1>Shared title</h1><p>${text}</p></div>
+      <deep-research-source-lists><div data-test-id="used-sources-button"><button aria-expanded="false">Sources used</button></div>
+      <div class="used-sources">${sources}</div></deep-research-source-lists></deep-research-immersive-panel>`);
+  };
+  const link = '<a href="https://example.com/used">Used study</a>';
+
+  it('opens the latest of two cards that share a title', async () => {
+    document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
+    panel('Findings of the older report.', link);
+    document.querySelector('#second')!.addEventListener('click', () => {
+      setTimeout(() => panel('Findings of the latest report.', link), 400);
+    });
+    const response = listener({ type: 'capture:dom-current', provider: 'gemini' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(response).resolves.toMatchObject({
+      domMarkdown: expect.stringContaining('Findings of the latest report.'), domCitations: [{ url: 'https://example.com/used' }],
+    });
+  });
+
+  it('opens the latest card again when the first click closes its panel', async () => {
+    document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
+    panel('Findings of the latest report.', link);
+    document.querySelector('#second')!.addEventListener('click', () => {
+      const open = document.querySelector('deep-research-immersive-panel');
+      if (open) open.remove();
+      else panel('Findings of the latest report.', link);
+    });
+    const response = listener({ type: 'capture:dom-current', provider: 'gemini' });
+    await vi.advanceTimersByTimeAsync(7_000);
+    await expect(response).resolves.toMatchObject({ domMarkdown: expect.stringContaining('Findings of the latest report.') });
+  });
+
+  it.each([
+    ['waits for a slow source list', 3_000, [expect.objectContaining({ url: 'https://example.com/used' })], undefined],
+    ['warns when the source list stays empty', undefined, [], [expect.stringContaining('source list did not load')]],
+  ])('%s', async (_name, delay, domCitations, sourceWarnings) => {
+    document.body.innerHTML = answerWithCard('only');
+    document.querySelector('#only')!.addEventListener('click', () => {
+      panel('The full research findings are in this panel.', '');
+      if (delay) setTimeout(() => document.querySelector('.used-sources')!.insertAdjacentHTML('beforeend', link), delay);
+    });
+    await start('researching', false, Date.now());
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(captures()).toHaveLength(1);
+    expect(captures()[0]).toMatchObject({ domOnly: true, domCitations, domMarkdown: expect.stringContaining('full research findings') });
+    expect((captures()[0] as { sourceWarnings?: string[] }).sourceWarnings).toEqual(sourceWarnings);
+  });
+});

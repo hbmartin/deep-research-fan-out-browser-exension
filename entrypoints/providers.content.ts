@@ -8,9 +8,9 @@ import { currentText, draftMatches, hasOtherDraft, injectQuery, submitWithEnter 
 import { collectLaunchSteps, grokExpertQuery, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_TIMEOUT_MS, MODEL_RESTORE_TIMEOUT_MS, type LaunchCheckResult, type LaunchResearchMode, type LaunchStep, type RecordLaunchStep } from '@/src/launch-trace';
 import type { BackgroundEvent, ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot } from '@/src/messages';
 import { findAll, findElement, findElementMatch, isEffectivelyHidden, isVisible } from '@/src/selectors';
-import { captureGrokResearchTrail, captureGrokResponseSources } from '@/src/sources';
+import { captureGrokResearchTrail, captureGrokResponseSources, trailCitations } from '@/src/sources';
 import { isSetupProviderStatus } from '@/src/state';
-import { isTerminalProviderStatus, type ProviderRunStatus, type RunId } from '@/src/types';
+import { isTerminalProviderStatus, type DomCitation, type ProviderRunStatus, type RunId } from '@/src/types';
 import { ProviderReporter } from '@/src/provider-reporting';
 import { ResponseControlIndex, isResponseControlActionable } from '@/src/response-controls';
 
@@ -30,6 +30,7 @@ interface ActiveRun {
   captureInFlight: boolean;
   captureFailureCount: number;
   captureRetryAt: number;
+  reportOpenFailures: number;
   completionCandidate?: StableResponseCandidate;
   timeoutGraceUntil?: number;
   captureSent: boolean;
@@ -96,6 +97,8 @@ const PAGE_QUOTA_REGION = '[role="alert"], [role="dialog"], dialog, [role="statu
 const PAGE_QUOTA_TERMINAL = /(?:\b(?:reached|hit|exceeded)\b.{0,120}\b(?:limit|quota)\b|\b(?:limit|quota)\b.{0,60}\b(?:reached|exceeded)\b)/i;
 const PAGE_QUOTA_EXCLUDED_REGION = 'nav, aside, [role="navigation"], [contenteditable="true"], textarea, [data-message-author-role="user"], user-query, [data-test-id="user-query"], [data-testid*="user-message" i]';
 const PLAN_APPENDED_REPORT_MIN_CHARS = 1000;
+const MAX_REPORT_OPEN_ATTEMPTS = 3;
+const EXPORT_TIMEOUT_MS = 15_000;
 const CHAT_ALREADY_STARTED = 'A chat had already started in this tab, so the query was not sent. Send it there if needed.';
 
 function delay(ms: number): Promise<void> {
@@ -183,6 +186,26 @@ function waitFor<T>(predicate: () => T | null, timeoutMs: number, signal = activ
     signal?.addEventListener('abort', onAbort, { once: true });
     localObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
   });
+}
+
+/** Waits for a result that stays the same for `quietMs`. After the time limit it returns the latest one. */
+async function waitForSettled<T>(
+  read: () => T | null, identify: (value: T) => unknown, quietMs: number, timeoutMs: number, signal: AbortSignal,
+): Promise<T | null> {
+  const deadline = Date.now() + timeoutMs;
+  let previous: unknown;
+  let since = Date.now();
+  for (;;) {
+    const value = read();
+    const current = value === null ? undefined : identify(value);
+    if (current !== previous) {
+      previous = current;
+      since = Date.now();
+    }
+    if ((value !== null && Date.now() - since >= quietMs) || Date.now() >= deadline) return value;
+    await delay(100);
+    signal.throwIfAborted();
+  }
 }
 
 const MENU_KEY_CODES = { ArrowDown: 40, ArrowRight: 39, ArrowLeft: 37, Escape: 27 } as const;
@@ -813,12 +836,19 @@ async function currentResponseSnapshot(
     }
   }
   if (!root) throw new Error(`No ${adapter.label} response is available to copy.`);
-  const signal = AbortSignal.timeout(6500);
-  const report = adapter.id === 'claude' ? await claudeArtifactReport(root, signal)
-    : adapter.id === 'gemini' ? await geminiArtifactReport(root, signal) : root;
+  const signal = AbortSignal.timeout(EXPORT_TIMEOUT_MS);
+  const report = await openReport(adapter, root, signal);
   const reportSnapshot = createResponseSnapshot(report);
-  const additionalSources = adapter.id === 'gemini' && report !== root ? await geminiReportSources(report, signal)
-    : adapter.id === 'grok' ? await captureGrokResponseSources(grokSourcesControl(root), signal) ?? [] : [];
+  const sourceWarnings: string[] = [];
+  let additionalSources: DomCitation[] = [];
+  if (adapter.id === 'gemini' && report !== root) additionalSources = await geminiReportSources(report, signal, sourceWarnings);
+  const grokSourcesToggle = adapter.id === 'grok' ? grokSourcesControl(root) : null;
+  if (grokSourcesToggle) {
+    const listed = await captureGrokResponseSources(grokSourcesToggle, signal);
+    const trail = listed ? undefined : await captureGrokResearchTrail(document, grokSourcesToggle, 5000, signal);
+    additionalSources = listed?.sources ?? trailCitations(trail!);
+    sourceWarnings.push(...(listed ?? trail!).warnings);
+  }
   if (currentConversationKey && !conversationKeysMatch(currentConversationKey, normalizeConversationKey(location.href, adapter.id), adapter.id)) {
     throw new Error('The provider tab moved to a different conversation while opening its report.');
   }
@@ -829,6 +859,7 @@ async function currentResponseSnapshot(
     pageUrl: location.href,
     domMarkdown,
     domCitations: mergeCitationInventories(additionalSources, domCitationInventory(report, adapter, reportSnapshot)),
+    ...(sourceWarnings.length ? { sourceWarnings } : {}),
   };
 }
 
@@ -879,14 +910,22 @@ async function claudeArtifactReport(root: HTMLElement, signal: AbortSignal): Pro
       .find((element) => element.closest('[role="group"]')?.getAttribute('aria-label') === title);
     return markdown?.querySelector('h1, h2, h3, p, li') ? markdown : null;
   };
-  const existing = body();
-  if (existing) return existing;
   signal.throwIfAborted();
-  card.click();
-  const loaded = await waitFor(body, 5000, signal);
-  signal.throwIfAborted();
-  if (!loaded) throw new Error('Claude’s completed artifact did not open.');
+  if (!body()) card.click();
+  if (!await waitFor(body, 5000, signal)) {
+    signal.throwIfAborted();
+    throw new Error('Claude’s completed artifact did not open.');
+  }
+  // The panel can show its first paragraphs while the rest still loads.
+  const loaded = await waitForSettled(body, (report) => report.textContent, 1000, 5000, signal);
+  if (!loaded) throw new Error('Claude’s completed artifact closed before it could be read.');
   return loaded;
+}
+
+/** Claude and Gemini keep the full report in a panel beside the conversation. */
+async function openReport({ id }: ProviderAdapter, root: HTMLElement, signal: AbortSignal): Promise<HTMLElement> {
+  if (id === 'claude') return claudeArtifactReport(root, signal);
+  return id === 'gemini' ? geminiArtifactReport(root, signal) : root;
 }
 
 function isGrokReportComplete(root?: HTMLElement | null): boolean {
@@ -903,14 +942,20 @@ function grokSourcesControl(root: HTMLElement): HTMLElement | null {
     ? root.nextElementSibling.querySelector<HTMLElement>('[data-testid="conversation-response-sources"]') : null;
 }
 
+const GEMINI_COMPLETED_CARD = 'immersive-entry-chip gem-processing-card.completed';
+
 function geminiCompletedCard(root?: HTMLElement | null): HTMLElement | null {
-  return root?.querySelector<HTMLElement>('immersive-entry-chip gem-processing-card.completed') ?? null;
+  return Array.from(root?.querySelectorAll<HTMLElement>(GEMINI_COMPLETED_CARD) ?? []).at(-1) ?? null;
+}
+
+function geminiCardTitle(card: HTMLElement): string {
+  return normalizeActivityText(card.querySelector('.card-title')?.textContent ?? '');
 }
 
 async function geminiArtifactReport(root: HTMLElement, signal: AbortSignal): Promise<HTMLElement> {
   const card = geminiCompletedCard(root);
   if (!card) return root;
-  const title = normalizeActivityText(card.querySelector('.card-title')?.textContent ?? '');
+  const title = geminiCardTitle(card);
   if (!title) throw new Error('Gemini’s completed research card has no title.');
   const body = () => {
     const panels = [...document.querySelectorAll<HTMLElement>('deep-research-immersive-panel')].filter((panel) => (
@@ -921,35 +966,41 @@ async function geminiArtifactReport(root: HTMLElement, signal: AbortSignal): Pro
     const report = panels[0]!.querySelector<HTMLElement>('#extended-response-markdown-content[aria-busy="false"]');
     return report?.querySelector('h1, h2, p') ? report : null;
   };
-  const existing = body();
-  if (existing) return existing;
-  signal.throwIfAborted();
-  card.click();
-  const opened = await waitFor(body, 5000, signal);
+  // An open panel shows only a title, so it can belong to an earlier report with the same one.
+  const shared = Array.from(document.querySelectorAll<HTMLElement>(GEMINI_COMPLETED_CARD))
+    .filter((item) => geminiCardTitle(item) === title).length > 1;
+  let opened = shared ? null : body();
+  // The first click can close the panel of the report that is already open.
+  for (let attempt = 0; attempt < (shared ? 2 : 1) && !opened; attempt += 1) {
+    signal.throwIfAborted();
+    card.click();
+    opened = shared ? await waitForSettled(body, (report) => report.textContent, 1000, 3000, signal) : await waitFor(body, 5000, signal);
+  }
   signal.throwIfAborted();
   if (!opened) throw new Error('Gemini’s completed research report did not open.');
   return opened;
 }
 
-async function geminiReportSources(report: HTMLElement, signal: AbortSignal) {
-  const panel = report.closest<HTMLElement>('deep-research-immersive-panel');
-  const lists = panel?.querySelector('deep-research-source-lists');
-  if (!lists) return [];
+async function geminiReportSources(report: HTMLElement, signal: AbortSignal, warnings: string[]): Promise<DomCitation[]> {
+  const lists = () => report.closest('deep-research-immersive-panel')?.querySelector('deep-research-source-lists');
+  let toggle: HTMLElement | null = null;
   const read = () => {
-    const sources = lists.querySelector<HTMLElement>('.used-sources');
-    return sources && sourceLinkInventory(sources, 'a[href^="http"]');
+    const used = lists()?.querySelector<HTMLElement>('.used-sources');
+    const sources = used ? sourceLinkInventory(used) : [];
+    if (sources.length) return sources;
+    if (!toggle) {
+      toggle = lists()?.querySelector<HTMLElement>('[data-test-id="used-sources-button"] button[aria-expanded="false"]') ?? null;
+      toggle?.click();
+    }
+    return null;
   };
-  const existing = read();
-  if (existing?.length) return existing;
-  const toggle = lists.querySelector<HTMLElement>('[data-test-id="used-sources-button"] button[aria-expanded="false"]');
-  toggle?.click();
   try {
-    return await waitFor(() => {
-      const sources = read();
-      return sources?.length ? sources : null;
-    }, 1000, signal) ?? [];
+    const sources = await waitForSettled(read, (found) => found.length, 300, 4000, signal);
+    if (!sources) warnings.push('Gemini’s source list did not load, so this report can be missing sources.');
+    return sources ?? [];
   } finally {
-    if (toggle?.isConnected && toggle.getAttribute('aria-expanded') === 'true') toggle.click();
+    const opened = toggle as HTMLElement | null;
+    if (opened?.isConnected && opened.getAttribute('aria-expanded') === 'true') opened.click();
   }
 }
 
@@ -1101,15 +1152,21 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
       throw new Error('Cannot capture an unverified or different provider conversation.');
     }
     const { id: provider } = capturingRun.adapter;
-    const reportRoot = provider === 'claude' ? await claudeArtifactReport(root, capturingRun.abort.signal)
-      : provider === 'gemini' ? await geminiArtifactReport(root, capturingRun.abort.signal) : root;
+    const sourceWarnings: string[] = [];
+    const reportRoot = await openReport(capturingRun.adapter, root, capturingRun.abort.signal).catch((error: unknown) => {
+      assertCurrent(capturingRun);
+      capturingRun.reportOpenFailures += 1;
+      if (capturingRun.reportOpenFailures < MAX_REPORT_OPEN_ATTEMPTS) throw error;
+      sourceWarnings.push(`${capturingRun.adapter.label}’s full report did not open, so this is only its reply in the conversation.`);
+      return root;
+    });
     assertCurrent(capturingRun);
     if (pageIdentity.kind === 'conversation' && !conversationKeysMatch(pageIdentity.key,
       normalizeConversationKey(location.href, capturingRun.adapter.id), capturingRun.adapter.id)) {
       throw new Error('The provider conversation changed while opening its report.');
     }
     const initialSnapshot = createResponseSnapshot(reportRoot);
-    const before = mergeCitationInventories(provider === 'gemini' && reportRoot !== root ? await geminiReportSources(reportRoot, capturingRun.abort.signal) : [],
+    const before = mergeCitationInventories(provider === 'gemini' && reportRoot !== root ? await geminiReportSources(reportRoot, capturingRun.abort.signal, sourceWarnings) : [],
       domCitationInventory(reportRoot, capturingRun.adapter, initialSnapshot));
     const title = initialSnapshot.content.querySelector('h1, h2, h3')?.textContent?.trim();
     await capturingRun.reporter.idle();
@@ -1128,8 +1185,11 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
     }
     let after = before;
     const grokSources = provider === 'grok' ? await captureGrokResponseSources(grokSourcesControl(root), capturingRun.abort.signal) : undefined;
-    if (grokSources?.length) after = mergeCitationInventories(grokSources, before);
-    const researchTrail = provider === 'grok' && !grokSources?.length
+    if (grokSources) {
+      after = mergeCitationInventories(grokSources.sources, before);
+      sourceWarnings.push(...grokSources.warnings);
+    }
+    const researchTrail = provider === 'grok' && !grokSources
       ? await captureGrokResearchTrail(document, toggle, 5000, capturingRun.abort.signal)
       : undefined;
     if (capturingRun.adapter.id !== 'grok' && toggle && shouldOpenSourceToggle(toggle)) {
@@ -1168,7 +1228,8 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
         researchTrail,
         title,
         copyControlObserved,
-        ...(reportRoot === root && !grokSources?.length ? {} : { domOnly: true }),
+        ...(reportRoot === root ? {} : { domOnly: true }),
+        ...(sourceWarnings.length ? { sourceWarnings } : {}),
       });
       applyProviderState(capturingRun, response?.providerState ?? {
         status: 'capturing',
@@ -1606,7 +1667,7 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
     researchTimedOutAt: event.researchTimedOutAt,
     conversationKey: normalizeConversationKey(event.conversationKey, adapter.id),
     captureSent: event.captureAccepted === true,
-    stopped: false, abort: new AbortController(), captureInFlight: false, captureFailureCount: 0, captureRetryAt: 0,
+    stopped: false, abort: new AbortController(), captureInFlight: false, captureFailureCount: 0, captureRetryAt: 0, reportOpenFailures: 0,
     finalResponseBaseline: createFinalResponseBaseline(
       resumeExistingResponse && latestExistingIsCompleted ? [] : existingRoots,
     ),

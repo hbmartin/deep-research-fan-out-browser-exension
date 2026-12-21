@@ -6,6 +6,7 @@ import type {
   CapturedSearch,
   CapturedSource,
   Citation,
+  DomCitation,
   ResearchSearchKind,
   ResearchSource,
   ResearchTrail,
@@ -138,7 +139,7 @@ function findOpenedPages(sidebar: HTMLElement): CapturedSource[] {
 }
 
 function reportedCount(toggle: HTMLElement): number | undefined {
-  const match = accessibleName(toggle).match(/(\d+)\s+sources/i);
+  const match = accessibleName(toggle).match(/(\d+)\s+sources?\b/i);
   return match ? Number(match[1]) : undefined;
 }
 
@@ -153,24 +154,66 @@ async function waitFor<T>(read: () => T | undefined, deadline: number, signal?: 
   return value;
 }
 
-export async function captureGrokResponseSources(toggle: HTMLElement | null, signal?: AbortSignal) {
+function openPanels(document: Document): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>('aside, [role="dialog"]')).filter((panel) => !isEffectivelyHidden(panel));
+}
+
+/** Closes what the Sources control opened, even when it is not a list this code can read. */
+function closeOpenedPanels(toggle: HTMLElement, before: readonly HTMLElement[]): void {
+  if (toggle.isConnected && toggle.getAttribute('aria-expanded') === 'true') {
+    toggle.click();
+    return;
+  }
+  for (const panel of openPanels(toggle.ownerDocument).filter((item) => !before.includes(item))) {
+    const close = sidebarCloseButton(panel);
+    if (close) close.click();
+    else panel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true }));
+  }
+}
+
+export interface GrokResponseSources {
+  sources: DomCitation[];
+  warnings: string[];
+}
+
+/** Reads the source list that some Grok answers open in a dialog. Resolves to nothing if no links appear there. */
+export async function captureGrokResponseSources(toggle: HTMLElement | null, signal?: AbortSignal): Promise<GrokResponseSources | undefined> {
   if (!toggle?.matches('[data-testid="conversation-response-sources"][aria-haspopup="dialog"]')) return;
   signal?.throwIfAborted();
+  const expected = reportedCount(toggle);
   const wasOpen = toggle.getAttribute('aria-expanded') === 'true';
+  const before = openPanels(toggle.ownerDocument);
   if (!wasOpen) toggle.click();
+  const read = () => {
+    const id = toggle.getAttribute('aria-controls');
+    const panel = id ? toggle.ownerDocument.getElementById(id) : null;
+    return panel?.matches('[role="dialog"]') && !isEffectivelyHidden(panel) ? sourceLinkInventory(panel) : [];
+  };
+  const count = (sources: DomCitation[]) => new Set(sources.map((source) => normalizeUrl(source.url))).size;
   try {
-    const sources = await waitFor(() => {
-      const id = toggle.getAttribute('aria-controls');
-      const panel = id ? toggle.ownerDocument.getElementById(id) : null;
-      if (!panel?.matches('[role="dialog"]') || isEffectivelyHidden(panel)) return;
-      const links = sourceLinkInventory(panel);
-      return links.length ? links : undefined;
+    let previous = 0;
+    // The list can fill in gradually, so wait for the count on the control, or for the list to stop growing.
+    await waitFor(() => {
+      const found = count(read());
+      const complete = found > 0 && (expected === undefined ? found === previous : found >= expected);
+      previous = found;
+      return complete || undefined;
     }, Date.now() + 3200, signal);
-    if (!sources) throw new Error('Grok’s source links did not load.');
-    return sources;
+    const sources = read();
+    const found = count(sources);
+    if (!found) return;
+    return { sources, warnings: expected !== undefined && found < expected
+      ? [`Grok reported ${expected} sources but ${found} were captured.`] : [] };
   } finally {
-    if (!wasOpen && toggle.isConnected && toggle.getAttribute('aria-expanded') === 'true') toggle.click();
+    if (!wasOpen) closeOpenedPanels(toggle, before);
   }
+}
+
+/** Lists what a research trail found as sources without a position in the report. */
+export function trailCitations({ searches, openedPages }: CapturedResearchTrail): DomCitation[] {
+  return [...searches.flatMap((search) => search.results), ...openedPages].map(({ url, title }, domOrder) => ({
+    url, title, domOrder, sourceList: true as const, contextBefore: '', contextAfter: '',
+  }));
 }
 
 export async function captureGrokResearchTrail(
@@ -201,6 +244,7 @@ export async function captureGrokResearchTrail(
     sidebar = undefined;
   }
   const openedByCapture = !sidebar;
+  const before = openPanels(document);
   if (!sidebar) {
     toggle.click();
     sidebar = await waitFor(() => {
@@ -211,6 +255,7 @@ export async function captureGrokResearchTrail(
     }, Date.now() + Math.min(timeoutMs, 3000), signal);
   }
   if (!sidebar) {
+    closeOpenedPanels(toggle, before);
     warnings.push('Grok Sources sidebar did not open.');
     return { reportedResultCount: total, searches: [], openedPages: [], warnings };
   }

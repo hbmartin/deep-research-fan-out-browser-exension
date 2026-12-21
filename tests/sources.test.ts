@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { captureGrokResearchTrail, normalizeResearchTrail } from '../src/sources';
+import { captureGrokResearchTrail, captureGrokResponseSources, normalizeResearchTrail, trailCitations } from '../src/sources';
 import type { CapturedResearchTrail, Citation } from '../src/types';
 
 const queries = [
@@ -217,4 +217,41 @@ it('rejects ambiguous simultaneously opened sidebars', async () => {
   expect(result.searches).toEqual([]);
   expect(result.warnings).toContain('Grok Sources sidebar did not open.');
   document.body.replaceChildren();
+});
+
+describe('Grok Sources control', () => {
+  afterEach(() => { vi.useRealTimers(); document.body.replaceChildren(); });
+
+  it.each([
+    ['its Close button', '<button aria-label="Close"></button>'],
+    ['Escape', ''],
+  ])('closes an unknown panel that it opened with %s', async (_name, control) => {
+    vi.useFakeTimers();
+    document.body.innerHTML = '<div role="dialog" id="unrelated"></div><button id="target" data-testid="conversation-response-sources" aria-haspopup="dialog">1 source</button>';
+    const toggle = document.querySelector<HTMLElement>('#target')!;
+    toggle.addEventListener('click', () => {
+      document.body.insertAdjacentHTML('beforeend', `<div role="dialog" id="unknown">Something new${control}</div>`);
+      const panel = document.querySelector('#unknown')!;
+      panel.querySelector('button')?.addEventListener('click', () => panel.remove());
+      if (!control) panel.addEventListener('keydown', (event) => { if ((event as KeyboardEvent).key === 'Escape') panel.remove(); });
+    });
+    const dialog = captureGrokResponseSources(toggle);
+    await vi.runAllTimersAsync();
+    await expect(dialog).resolves.toBeUndefined();
+    expect(document.querySelector('#unknown')).toBeNull();
+
+    const trail = captureGrokResearchTrail(document, toggle, 50);
+    await vi.runAllTimersAsync();
+    await expect(trail).resolves.toMatchObject({ reportedResultCount: 1, warnings: ['Grok Sources sidebar did not open.'] });
+    expect(document.querySelector('#unknown')).toBeNull();
+    expect(document.querySelector('#unrelated')).not.toBeNull();
+  });
+
+  it('lists a research trail as sources without a position', () => {
+    expect(trailCitations({ searches: [{ kind: 'web', query: 'one', expectedResultCount: 1, results: [{ url: 'https://example.com/one', title: 'One' }] }],
+      openedPages: [{ url: 'https://example.com/two', title: 'Two' }], warnings: [] })).toEqual([
+      { url: 'https://example.com/one', title: 'One', domOrder: 0, sourceList: true, contextBefore: '', contextAfter: '' },
+      { url: 'https://example.com/two', title: 'Two', domOrder: 1, sourceList: true, contextBefore: '', contextAfter: '' },
+    ]);
+  });
 });

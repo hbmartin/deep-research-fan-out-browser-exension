@@ -211,7 +211,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
       citationAnchors: [{ kind: 'css', value: 'a[href^="http"]' }],
       sourcesPanelToggle: [
         { kind: 'testid', value: 'conversation-response-sources', pick: 'last' },
-        { kind: 'aria', role: 'button', name: /^\d+\s+sources$/i, pick: 'last' },
+        { kind: 'aria', role: 'button', name: /^\d+\s+sources?$/i, pick: 'last' },
       ],
       loginWall: commonLogin,
       quotaNotice: [{ kind: 'text', value: commonQuotaResponse }],
