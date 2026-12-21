@@ -1,16 +1,16 @@
 import { ADAPTERS, classifyProviderPage, conversationKeysMatch, GROK_EXPERT_OPTION, GROK_EXPERT_SELECTED, GROK_MODEL_PICKER, GROK_STOP_CONTROL, normalizeConversationKey, providerFromLocation, type ProviderAdapter, type ProviderPageIdentity, type SelectorChain } from '@/src/adapters';
 import { tokenContainment } from '@/src/citations';
-import { isChatGptPlanUrl } from '@/src/chatgpt-plan';
+import { identifyChatGptCard, isChatGptPlanUrl } from '@/src/chatgpt-plan';
 import { contentToMarkdown, createFinalResponseBaseline, createResponseSnapshot, domCitationCount, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, normalizeActivityText, responseFingerprint, shouldOpenSourceToggle, sourceLinkInventory, sourceToggleState, type FinalResponseBaseline, type ResponseSnapshot, type StableResponseCandidate } from '@/src/dom-capture';
 import { ContentMessageError, sendContentMessage } from '@/src/content-messaging';
 import { PROGRESS_TRAILING_DURATION } from '@/src/durations';
 import { currentText, draftMatches, hasOtherDraft, injectQuery, submitWithEnter } from '@/src/injection';
-import { collectLaunchSteps, grokExpertQuery, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchResearchMode, type LaunchStep, type RecordLaunchStep } from '@/src/launch-trace';
+import { collectLaunchSteps, grokExpertQuery, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_TIMEOUT_MS, MODEL_RESTORE_TIMEOUT_MS, type LaunchCheckResult, type LaunchResearchMode, type LaunchStep, type RecordLaunchStep } from '@/src/launch-trace';
 import type { BackgroundEvent, ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot } from '@/src/messages';
-import { findAll, findElement, findElementMatch, isEffectivelyHidden } from '@/src/selectors';
-import { captureGrokResearchTrail, captureGrokResponseSources } from '@/src/sources';
+import { findAll, findElement, findElementMatch, isEffectivelyHidden, isVisible } from '@/src/selectors';
+import { captureGrokResearchTrail, captureGrokResponseSources, trailCitations } from '@/src/sources';
 import { isSetupProviderStatus } from '@/src/state';
-import { isTerminalProviderStatus, type ProviderRunStatus, type RunId } from '@/src/types';
+import { isTerminalProviderStatus, type DomCitation, type ProviderRunStatus, type RunId } from '@/src/types';
 import { ProviderReporter } from '@/src/provider-reporting';
 import { ResponseControlIndex, isResponseControlActionable } from '@/src/response-controls';
 
@@ -30,12 +30,14 @@ interface ActiveRun {
   captureInFlight: boolean;
   captureFailureCount: number;
   captureRetryAt: number;
+  reportOpenFailures: number;
   completionCandidate?: StableResponseCandidate;
   timeoutGraceUntil?: number;
   captureSent: boolean;
   finalResponseBaseline: FinalResponseBaseline;
   copyButtonBaseline: ReadonlySet<HTMLElement>;
-  automationInFlight: boolean;
+  /** Setup that is still running. */
+  automation?: Promise<void>;
   submissionAttempted: boolean;
   manualSetupRequired: boolean;
   timeoutActivity: TimeoutActivity;
@@ -95,6 +97,9 @@ const PAGE_QUOTA_REGION = '[role="alert"], [role="dialog"], dialog, [role="statu
 const PAGE_QUOTA_TERMINAL = /(?:\b(?:reached|hit|exceeded)\b.{0,120}\b(?:limit|quota)\b|\b(?:limit|quota)\b.{0,60}\b(?:reached|exceeded)\b)/i;
 const PAGE_QUOTA_EXCLUDED_REGION = 'nav, aside, [role="navigation"], [contenteditable="true"], textarea, [data-message-author-role="user"], user-query, [data-test-id="user-query"], [data-testid*="user-message" i]';
 const PLAN_APPENDED_REPORT_MIN_CHARS = 1000;
+const MAX_REPORT_OPEN_ATTEMPTS = 3;
+const EXPORT_TIMEOUT_MS = 15_000;
+const CHAT_ALREADY_STARTED = 'A chat had already started in this tab, so the query was not sent. Send it there if needed.';
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -183,6 +188,26 @@ function waitFor<T>(predicate: () => T | null, timeoutMs: number, signal = activ
   });
 }
 
+/** Waits for a result that stays the same for `quietMs`. After the time limit it returns the latest one. */
+async function waitForSettled<T>(
+  read: () => T | null, identify: (value: T) => unknown, quietMs: number, timeoutMs: number, signal: AbortSignal,
+): Promise<T | null> {
+  const deadline = Date.now() + timeoutMs;
+  let previous: unknown;
+  let since = Date.now();
+  for (;;) {
+    const value = read();
+    const current = value === null ? undefined : identify(value);
+    if (current !== previous) {
+      previous = current;
+      since = Date.now();
+    }
+    if ((value !== null && Date.now() - since >= quietMs) || Date.now() >= deadline) return value;
+    await delay(100);
+    signal.throwIfAborted();
+  }
+}
+
 const MENU_KEY_CODES = { ArrowDown: 40, ArrowRight: 39, ArrowLeft: 37, Escape: 27 } as const;
 
 function pressMenuKey(element: HTMLElement, key: keyof typeof MENU_KEY_CODES): void {
@@ -207,24 +232,74 @@ async function openMenu<T>(trigger: HTMLElement, opened: () => T | null, signal:
   pressMenuKey(trigger, 'ArrowDown');
 }
 
+function isMenuItem(element: HTMLElement): boolean {
+  return element.getAttribute('role')?.startsWith('menuitem') === true || element.closest('[role="menu"]') !== null;
+}
+
+function isExpanded(element: HTMLElement | null | undefined): boolean {
+  return element?.getAttribute('aria-expanded') === 'true';
+}
+
+/**
+ * An open menu can hold focus, and items it leaves behind look like a mode that was cleared.
+ * Returns whether the trigger reports the menu closed.
+ */
+async function closeMenu(trigger: () => HTMLElement | null, item: () => HTMLElement | null, signal: AbortSignal): Promise<boolean> {
+  const closed = () => isExpanded(trigger()) || item() ? null : true;
+  if (closed()) return true;
+  pressMenuKey(item() ?? trigger()!, 'Escape');
+  if (!await waitFor(closed, 300, signal)) {
+    signal.throwIfAborted();
+    if (isExpanded(trigger())) trigger()!.click();
+    await waitFor(closed, 700, signal);
+  }
+  signal.throwIfAborted();
+  return !isExpanded(trigger());
+}
+
+function researchMenu({ selectors }: ProviderAdapter) {
+  const trigger = () => findElement(selectors.modeEntry);
+  const listed = (chain?: SelectorChain) => {
+    const match = chain ? findElementMatch(chain) : null;
+    const entry = match && trigger();
+    if (!match || match.element === entry) return null;
+    // Some menus leave their items on the page after they close.
+    return entry?.getAttribute('aria-expanded') === 'false' && isMenuItem(match.element) ? null : match;
+  };
+  const option = () => listed(selectors.modeOption);
+  const submenu = () => listed(selectors.modeSubmenu);
+  return {
+    option,
+    submenu,
+    close: (signal: AbortSignal) => closeMenu(trigger, () => {
+      const item = findElement(selectors.modeOption) ?? (selectors.modeSubmenu ? findElement(selectors.modeSubmenu) : null);
+      return item && item !== trigger() && isMenuItem(item) ? item : null;
+    }, signal),
+  };
+}
+
 async function findResearchControl(
-  adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep, timeoutMs: number,
+  adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep, timeoutMs: number, confirmOnly = false,
 ) {
   const { selectors } = adapter;
-  const entry = findElementMatch(selectors.modeEntry);
-  record({ stage: 'modeEntry', outcome: entry ? 'found' : 'missing', selectorIndex: entry?.selectorIndex });
-  const option = () => {
-    const match = findElementMatch(selectors.modeOption);
-    return match?.element === entry?.element ? null : match;
-  };
-  const submenu = () => selectors.modeSubmenu ? findElementMatch(selectors.modeSubmenu) : null;
+  const { option, submenu } = researchMenu(adapter);
   const confirmed = () => findElementMatch(selectors.modeConfirmed);
-  if (entry && entry.element.getAttribute('aria-expanded') !== 'true' && !option() && !submenu()) {
-    signal.throwIfAborted();
-    await openMenu(entry.element, () => option() ?? submenu() ?? (entry.element.getAttribute('aria-expanded') === 'true' ? entry : null), signal);
+  const findEntry = () => {
+    if (!confirmOnly) return findElementMatch(selectors.modeEntry);
+    // A plain toggle would turn research mode off, so only open something that reports a menu.
+    const element = findAll(selectors.modeEntry).find((item) => item.hasAttribute('aria-haspopup') || item.hasAttribute('aria-expanded'));
+    return element ? { element, selectorIndex: undefined } : null;
+  };
+  // Mode controls can appear after the composer does.
+  if (!confirmOnly) await waitFor(() => findEntry() ?? option() ?? submenu() ?? confirmed(), timeoutMs, signal);
+  signal.throwIfAborted();
+  const entry = findEntry();
+  record({ stage: 'modeEntry', outcome: entry ? 'found' : 'missing', selectorIndex: entry?.selectorIndex });
+  if (entry && !isExpanded(entry.element) && !option() && !submenu()) {
+    await openMenu(entry.element, () => option() ?? submenu() ?? (isExpanded(entry.element) ? entry : null), signal);
     record({ stage: 'modeEntry', outcome: 'opened', selectorIndex: entry.selectorIndex });
   }
-  if (!entry && !option() && !submenu()) return { entry, choice: null, selected: null };
+  if (!entry && !option() && !submenu()) return { entry, choice: null, selected: confirmed() };
   let choice = await waitFor(() => confirmed() ?? option() ?? submenu(), timeoutMs, signal);
   signal.throwIfAborted();
   if (choice && choice.element === submenu()?.element) {
@@ -236,87 +311,141 @@ async function findResearchControl(
   return { entry, choice, selected: confirmed() };
 }
 
-async function selectChatGptInstant(signal: AbortSignal, record: RecordLaunchStep): Promise<boolean> {
-  const modelTrigger = () => findElement([{ kind: 'css', value: 'button[aria-label="Select ChatGPT model"][data-selected-reasoning-effort]' }]);
-  const model = modelTrigger();
-  if (!model || model.getAttribute('data-selected-reasoning-effort') === 'none') return false;
-  const powerSelector = '[role="menuitem"][data-reasoning-slider="true"]';
-  const power = () => findElement([{ kind: 'css', value: powerSelector }]);
-  const defaultModel = () => findElement([{ kind: 'aria', role: 'menuitemradio', name: 'Default' }]);
-  const instant = () => modelTrigger()?.getAttribute('data-selected-reasoning-effort') === 'none' ? model : null;
-  let picker: Element | null = null;
-  try {
-    await openMenu(model, power, signal);
-    const powerControl = await waitFor(power, 1000, signal);
+const CHATGPT_EFFORT_SLIDER = '[role="menuitem"][data-reasoning-slider="true"]';
+const CHATGPT_MODEL_LIST = '[role="menuitem"][data-model-picker-view-toggle="true"]';
+
+/** Switches ChatGPT to Instant, which offers Deep research, and can put the original model back. */
+function chatGptModelPicker(record: RecordLaunchStep) {
+  const visible = (value: string) => findElement([{ kind: 'css', value }]);
+  // An open picker can hide its own button, which still reports the current effort.
+  const trigger = () => {
+    const buttons = Array.from(document.querySelectorAll<HTMLElement>('button[data-selected-reasoning-effort]'))
+      .filter((button) => /^select chatgpt model/i.test(button.getAttribute('aria-label') ?? ''));
+    return buttons.find((button) => isVisible(button)) ?? buttons[0] ?? null;
+  };
+  const effort = () => trigger()?.getAttribute('data-selected-reasoning-effort') ?? undefined;
+  const slider = () => visible(CHATGPT_EFFORT_SLIDER);
+  const level = () => slider()?.querySelector('[role="slider"]')?.getAttribute('aria-valuenow') ?? undefined;
+  const label = (model?: Element | null) => normalizeActivityText(model?.textContent ?? '') || undefined;
+  const models = () => Array.from(document.querySelector(`${CHATGPT_EFFORT_SLIDER}, ${CHATGPT_MODEL_LIST}`)
+    ?.closest('[role="menu"]')?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? []);
+  const currentModel = () => label(models().find((model) => model.getAttribute('aria-checked') === 'true'));
+  let original: { effort: string; level?: string; model?: string } | undefined;
+  let changed = false;
+  let modelChanged = false;
+
+  const open = async (signal: AbortSignal): Promise<boolean> => {
+    const model = trigger();
+    if (!slider() && model) await openMenu(model, slider, signal);
+    const opened = await waitFor(slider, 1000, signal);
     signal.throwIfAborted();
-    picker = powerControl?.closest('[role="menu"]') ?? null;
-    const checkedDefault = () => {
-      const checked = picker?.querySelector('[role="menuitemradio"][aria-checked="true"]');
-      return checked?.textContent?.trim() === 'Default' ? checked : null;
-    };
-    if (!checkedDefault()) {
-      const modelList = findElement([{ kind: 'css', value: '[role="menuitem"][data-model-picker-view-toggle="true"]' }]);
-      if (!defaultModel() && modelList) {
-        modelList.click();
+    return !!opened;
+  };
+  const chooseModel = async (matches: (name: string) => boolean, signal: AbortSignal): Promise<boolean> => {
+    const chosen = () => matches(currentModel() ?? '');
+    // Choosing a model can close the picker, so reopen it to verify the choice.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (!await open(signal)) return false;
+      if (chosen()) return true;
+      if (attempt === 2) return false;
+      const option = () => findAll([{ kind: 'css', value: '[role="menuitemradio"]' }]).find((model) => matches(label(model) ?? '')) ?? null;
+      const list = visible(CHATGPT_MODEL_LIST);
+      if (!option() && list) {
+        list.click();
         record({ stage: 'modePrerequisite', outcome: 'opened' });
       }
-      const choice = await waitFor(defaultModel, 1000, signal);
+      const choice = await waitFor(option, 1000, signal);
       signal.throwIfAborted();
       if (!choice) return false;
+      if (original) original.model ??= currentModel();
+      changed = modelChanged = true;
       choice.click();
-      const selected = await waitFor(() => checkedDefault() && power(), 1500, signal);
-      signal.throwIfAborted();
-      if (!selected) return false;
       record({ stage: 'modePrerequisite', outcome: 'selected' });
+      await waitFor(() => (chosen() && slider()) || !models().length ? true : null, 1500, signal);
+      signal.throwIfAborted();
     }
-    const level = () => power()?.querySelector('[role="slider"]')?.getAttribute('aria-valuenow');
-    for (let attempt = 0; attempt < 5 && !instant(); attempt += 1) {
-      const control = power();
+    return false;
+  };
+  const setEffort = async (target: string, targetLevel: number, signal: AbortSignal): Promise<boolean> => {
+    for (let attempt = 0; attempt < 8 && effort() !== target; attempt += 1) {
+      if (!await open(signal)) break;
+      const control = slider();
       const previous = level();
-      if (!control || !previous || Number(previous) <= 0) break;
-      pressMenuKey(control, 'ArrowLeft');
-      await waitFor(() => instant() ?? (level() !== previous ? control : null), 500, signal);
+      if (!control || previous === undefined || Number(previous) === targetLevel) break;
+      changed = true;
+      pressMenuKey(control, Number(previous) > targetLevel ? 'ArrowLeft' : 'ArrowRight');
+      await waitFor(() => effort() === target || level() !== previous ? true : null, 500, signal);
       signal.throwIfAborted();
       if (level() === previous) break;
     }
-    return !!instant();
-  } finally {
-    if (!signal.aborted && model.getAttribute('aria-expanded') === 'true') pressMenuKey(power() ?? model, 'Escape');
-    await waitFor(() => !picker?.isConnected || !picker.querySelector(powerSelector) ? model : null, 750, signal);
-  }
+    return effort() === target;
+  };
+  const close = (signal: AbortSignal) => closeMenu(trigger, slider, signal);
+
+  return {
+    async selectInstant(signal: AbortSignal): Promise<boolean> {
+      const selected = effort();
+      if (selected === undefined || selected === 'none') return false;
+      original ??= { effort: selected };
+      try {
+        if (!await open(signal)) return false;
+        original.level ??= level();
+        original.model ??= currentModel();
+        const defaultModel = await chooseModel((name) => /^default/i.test(name), signal);
+        return effort() === 'none' || (defaultModel && await setEffort('none', 0, signal));
+      } finally {
+        if (!signal.aborted) await close(signal);
+      }
+    },
+    /** Undoes what `selectInstant` changed. Returns false if the model may still differ, and can then be tried again. */
+    async restore(signal: AbortSignal): Promise<boolean> {
+      if (!changed || !original) return true;
+      const { effort: originalEffort, level: originalLevel, model } = original;
+      let restored = false;
+      try {
+        restored = (!modelChanged || (model !== undefined && await chooseModel((name) => name === model, signal)))
+          && (effort() === originalEffort
+            || (originalLevel !== undefined && await setEffort(originalEffort, Number(originalLevel), signal)));
+        await close(signal);
+      } catch {
+        restored = false;
+      }
+      if (restored) changed = false;
+      record({ stage: 'modePrerequisite', outcome: restored ? 'restored' : 'failed' });
+      return restored;
+    },
+  };
 }
 
+type ChatGptModelPicker = ReturnType<typeof chatGptModelPicker>;
+const MODEL_NOT_RESTORED = 'ChatGPT may still be set to Instant. Choose your usual model again.';
+
 async function confirmResearchMode(
-  adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep, markerTimeoutMs = 0,
+  adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep, timeoutMs = 0,
 ): Promise<boolean> {
-  const marker = await waitFor(() => findElementMatch(adapter.selectors.modeConfirmed), markerTimeoutMs, signal);
-  signal.throwIfAborted();
-  if (marker) {
-    record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: marker.selectorIndex });
-    return true;
-  }
-  if (adapter.confirmModeInMenu) {
-    const { choice, selected } = await findResearchControl(adapter, signal, record, 1500);
-    const checked = choice?.element.getAttribute('role') === 'menuitemcheckbox'
-      && choice.element.getAttribute('aria-checked') === 'true';
-    if (checked) record({ stage: 'modeOption', outcome: 'confirmed', selectorIndex: choice.selectorIndex });
-    let closed = true;
-    const menuTrigger = () => findElement(adapter.selectors.modeEntry);
-    const entry = menuTrigger();
-    if (entry?.getAttribute('aria-expanded') === 'true') {
-      entry.click();
-      closed = Boolean(await waitFor(
-        () => menuTrigger()?.getAttribute('aria-expanded') === 'true' ? null : entry, 1000, signal,
-      ));
-      signal.throwIfAborted();
-    }
-    if (closed && (checked || selected)) {
-      record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: selected?.selectorIndex });
-      return true;
+  const started = performance.now();
+  const findMarker = async (ms: number) => {
+    const marker = await waitFor(() => findElementMatch(adapter.selectors.modeConfirmed), ms, signal);
+    signal.throwIfAborted();
+    return marker;
+  };
+  let marker = await findMarker(adapter.confirmModeInMenu ? Math.min(300, timeoutMs) : timeoutMs);
+  if (!marker && adapter.confirmModeInMenu) {
+    const { choice, selected } = await findResearchControl(adapter, signal, record, 1500, true);
+    const checked = /^menuitem(?:checkbox|radio)$/.test(choice?.element.getAttribute('role') ?? '')
+      && choice?.element.getAttribute('aria-checked') === 'true';
+    if (checked) record({ stage: 'modeOption', outcome: 'confirmed', selectorIndex: choice?.selectorIndex });
+    if (await researchMenu(adapter).close(signal)) {
+      if (checked) {
+        record({ stage: 'modeConfirmed', outcome: 'confirmed' });
+        return true;
+      }
+      // A plain menu item has no checked state, so its indicator is the only evidence.
+      marker = selected ?? await findMarker(Math.max(0, timeoutMs - (performance.now() - started)));
     }
   }
-  record({ stage: 'modeConfirmed', outcome: 'missing' });
-  return false;
+  record({ stage: 'modeConfirmed', outcome: marker ? 'confirmed' : 'missing', selectorIndex: marker?.selectorIndex });
+  return !!marker;
 }
 
 type ModeActivation = { mode: LaunchResearchMode } | { error: string };
@@ -330,24 +459,25 @@ async function activateGrokModelPicker(signal: AbortSignal, record: RecordLaunch
     return { error: 'Grok did not offer DeepSearch or Expert mode.' };
   }
   const option = () => findElementMatch(adapter.selectors.modeOption) ?? findElementMatch(GROK_EXPERT_OPTION);
-  const expanded = () => picker.getAttribute('aria-expanded') === 'true' ? picker : null;
-  if (!expanded() && !option()) await openMenu(picker, () => option()?.element ?? expanded(), signal);
+  const expanded = () => isExpanded(picker) ? picker : null;
+  const close = () => closeMenu(() => findElement(GROK_MODEL_PICKER), () => option()?.element ?? null, signal);
+  if (!expanded()) await openMenu(picker, () => expanded() ?? option()?.element ?? null, signal);
   const choice = await waitFor(option, 1500, signal);
   signal.throwIfAborted();
   const deepSearch = findElementMatch(adapter.selectors.modeOption);
   if (deepSearch && deepSearch.element === choice?.element) {
     deepSearch.element.click();
     record({ stage: 'modeOption', outcome: 'selected', selectorIndex: deepSearch.selectorIndex });
-    return await confirmResearchMode(adapter, signal, record, 3000)
-      ? { mode: 'research' } : { error: 'Could not verify Grok DeepSearch.' };
+    const confirmed = await confirmResearchMode(adapter, signal, record, 3000);
+    await close();
+    return confirmed ? { mode: 'research' } : { error: 'Could not verify Grok DeepSearch.' };
   }
 
   if (choice && choice.element.getAttribute('aria-checked') !== 'true') {
     choice.element.click();
     record({ stage: 'expertModel', outcome: 'selected' });
-  } else if (expanded()) {
-    pressMenuKey(choice?.element ?? picker, 'Escape');
   }
+  await close();
   const selected = await waitFor(() => findElement(GROK_EXPERT_SELECTED), 1500, signal);
   signal.throwIfAborted();
   record({ stage: 'expertModel', outcome: selected ? 'confirmed' : 'missing' });
@@ -355,8 +485,9 @@ async function activateGrokModelPicker(signal: AbortSignal, record: RecordLaunch
 }
 
 async function activateResearchMode(
-  adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep,
+  adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep, modelPicker: ChatGptModelPicker,
 ): Promise<ModeActivation> {
+  const { close } = researchMenu(adapter);
   const initial = findElementMatch(adapter.selectors.modeConfirmed);
   if (initial) {
     record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: initial.selectorIndex });
@@ -364,8 +495,8 @@ async function activateResearchMode(
   }
   let { entry, choice, selected } = await findResearchControl(adapter, signal, record, 3000);
   if (adapter.id === 'chatgpt' && !choice && !selected && entry) {
-    if (entry.element.getAttribute('aria-expanded') === 'true') entry.element.click();
-    const instant = await selectChatGptInstant(signal, record);
+    await close(signal);
+    const instant = await modelPicker.selectInstant(signal);
     record({ stage: 'modePrerequisite', outcome: instant ? 'confirmed' : 'missing' });
     if (instant) {
       ({ entry, choice, selected } = await findResearchControl(adapter, signal, record, 3000));
@@ -376,20 +507,25 @@ async function activateResearchMode(
     }
   }
   if (selected) {
+    await close(signal);
     record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: selected.selectorIndex });
     return { mode: 'research' };
   }
   if (!choice) {
     record({ stage: 'modeOption', outcome: 'missing' });
+    await close(signal);
     if (adapter.id === 'grok') return activateGrokModelPicker(signal, record);
-    return { error: adapter.unavailableResearchMessage ?? (entry
-      ? 'Could not find the deep research mode option.' : 'Could not find the deep research mode control.') };
+    const error = adapter.unavailableResearchMessage ?? (entry
+      ? 'Could not find the deep research mode option.' : 'Could not find the deep research mode control.');
+    return { error: await modelPicker.restore(signal) ? error : `${error} ${MODEL_NOT_RESTORED}` };
   }
   if (choice.element.getAttribute('aria-checked') !== 'true') {
     choice.element.click();
     record({ stage: 'modeOption', outcome: 'selected', selectorIndex: choice.selectorIndex });
   }
-  if (!(await confirmResearchMode(adapter, signal, record, adapter.confirmModeInMenu ? 300 : 3000))) {
+  const confirmed = await confirmResearchMode(adapter, signal, record, 3000);
+  await close(signal);
+  if (!confirmed) {
     return { error: 'Could not confirm deep research mode. Set it manually and send.' };
   }
   return { mode: 'research' };
@@ -404,9 +540,10 @@ type LaunchMode =
 
 async function prepareLaunch(
   adapter: ProviderAdapter, query: string, signal: AbortSignal, record: RecordLaunchStep,
-  mode: LaunchMode,
+  mode: LaunchMode, modelPicker = chatGptModelPicker(record),
 ): Promise<LaunchPreparation> {
   const { selectors } = adapter;
+  let composerSelectors = selectors.composer;
   let composer: ReturnType<typeof findElementMatch> = null;
   for (let attempt = 0; attempt < 2 && !composer; attempt += 1) {
     if (findElement(selectors.loginWall)) {
@@ -417,7 +554,8 @@ async function prepareLaunch(
       record({ stage: 'composer', outcome: 'quota_exhausted' });
       return { ready: false, status: 'quota_exhausted', detail: `${adapter.label} deep research limit reached.` };
     }
-    composer = await waitFor(() => findElementMatch(selectors.composer), 15_000, signal);
+    if (attempt && selectors.composerFallback) composerSelectors = [...selectors.composer, ...selectors.composerFallback];
+    composer = await waitFor(() => findElementMatch(composerSelectors), 15_000, signal);
     signal.throwIfAborted();
     if (!composer && attempt === 0) await delay(2000);
     signal.throwIfAborted();
@@ -426,17 +564,22 @@ async function prepareLaunch(
   if (!composer) return { ready: false, status: 'manual_required', detail: 'Page did not become ready after two attempts.' };
   const existingDraft = mode.dryRun && mode.useExistingDraft ? currentText(composer.element).trim() : '';
   if (existingDraft) query = existingDraft;
+  let insertionAttempted = false;
+  // Sending into a chat that has already started would repeat the query or answer someone else's question.
+  const checkPage = (): LaunchPreparation | undefined => {
+    const { kind } = classifyProviderPage(location.href, adapter.id);
+    if (mode.dryRun ? kind === 'entry' : kind !== 'conversation') return;
+    record({ stage: 'draft', outcome: 'unavailable' });
+    return { ready: false, status: 'manual_required', detail: mode.dryRun ? 'The test tab moved away from the new chat.' : CHAT_ALREADY_STARTED };
+  };
   const checkComposer = (element: HTMLElement): LaunchPreparation | undefined => {
-    if (!mode.dryRun) return;
-    if (classifyProviderPage(location.href, adapter.id).kind !== 'entry') {
-      record({ stage: 'draft', outcome: 'unavailable' });
-      return { ready: false, status: 'manual_required', detail: 'The test tab moved away from the new chat.' };
-    }
+    const pageBlock = checkPage();
+    if (pageBlock || !mode.dryRun) return pageBlock;
     if (existingDraft && !draftMatches(element, query)) {
       record({ stage: 'draft', outcome: 'changed' });
       return { ready: false, status: 'manual_required', detail: 'The existing draft changed during setup.' };
     }
-    if (!existingDraft && hasOtherDraft(element, query, adapter.id === 'chatgpt')) {
+    if (!existingDraft && !insertionAttempted && hasOtherDraft(element, query, adapter.id === 'chatgpt')) {
       record({ stage: 'draft', outcome: 'draft_present' });
       return { ready: false, status: 'manual_required', detail: 'The test tab already contains a draft. Open the test tab to review it.' };
     }
@@ -454,20 +597,19 @@ async function prepareLaunch(
       record({ stage: 'draft', insertion: 'existing', outcome: matched ? 'matched' : 'changed' });
       return matched;
     }
-    return injectQuery(composer.element, adapter.composerKind, query,
-      (insertion, outcome) => record({ stage: 'draft', outcome, insertion }), adapter.draftInsertion);
+    insertionAttempted = true;
+    return injectQuery(composer.element, query, (insertion, outcome) => record({ stage: 'draft', outcome, insertion }),
+      { strategy: adapter.draftInsertion, splitLines: import.meta.env.FIREFOX });
   };
-  const draftError = (): LaunchPreparation => ({ ready: false, status: 'manual_required', detail: mode.dryRun
-    ? 'Could not verify the draft.' : 'Could not verify the draft. Check it or replace it with the query before sending.' });
-  // ChatGPT inserts its research token into the editor at the draft's caret.
-  if (adapter.id === 'chatgpt' && !await fillDraft()) return draftError();
+  // ChatGPT inserts its research token into the editor at the draft's caret. A draft that fails here is retried below.
+  if (adapter.id === 'chatgpt') await fillDraft();
   if (!mode.dryRun) await mode.reportPhase('setting_mode');
   signal.throwIfAborted();
-  const activation = await activateResearchMode(adapter, signal, record);
+  const activation = await activateResearchMode(adapter, signal, record, modelPicker);
   const grokExpert = 'mode' in activation && activation.mode === 'grok-expert';
   if ('mode' in activation && !mode.dryRun) await mode.reportPhase('submitting', grokExpert);
   signal.throwIfAborted();
-  composer = findElementMatch(selectors.composer);
+  composer = findElementMatch(composerSelectors);
   const draftBlock = composer && checkComposer(composer.element);
   if (draftBlock) return draftBlock;
   if (grokExpert) {
@@ -478,7 +620,7 @@ async function prepareLaunch(
     }
     query = expertQuery;
   }
-  const filled = adapter.id === 'chatgpt' ? !!composer && draftMatches(composer.element, query) : await fillDraft();
+  const filled = await fillDraft();
   signal.throwIfAborted();
   if ('error' in activation) {
     const detail = mode.dryRun
@@ -486,7 +628,10 @@ async function prepareLaunch(
       : filled ? activation.error : `${activation.error} Check the draft and paste the query if needed.`;
     return { ready: false, status: 'manual_required', detail };
   }
-  if (!composer || !filled) return draftError();
+  if (!composer || !filled) {
+    return { ready: false, status: 'manual_required', detail: `Could not verify the draft. ${grokExpert ? 'Expert mode' : 'Deep research'} is on.${
+      mode.dryRun ? '' : ' Replace the draft with your query before sending.'}` };
+  }
   composer.element.focus();
   if (adapter.submitStrategy === 'button') await waitFor(() => findElementMatch(selectors.submitButton), 12000, signal);
   signal.throwIfAborted();
@@ -496,11 +641,13 @@ async function prepareLaunch(
     if (!grokExpert) record({ stage: 'modeConfirmed', outcome: 'cleared' });
     return { ready: false, status: 'manual_required', detail: `${grokExpert ? 'Grok Expert' : 'Deep research'} mode changed during setup. Select it before sending.` };
   }
-  composer = findElementMatch(selectors.composer);
+  composer = findElementMatch(composerSelectors);
   if (!composer || !draftMatches(composer.element, query)) {
     record({ stage: 'draft', outcome: composer ? 'changed' : 'unavailable' });
     return { ready: false, status: 'manual_required', detail: 'The draft changed during the research mode check.' };
   }
+  const pageBlock = checkPage();
+  if (pageBlock) return pageBlock;
   if (adapter.submitStrategy === 'enter') return { ready: true, composer: composer.element, existingDraft: !!existingDraft, researchMode: activation.mode };
   const verifiedSubmit = findElementMatch(selectors.submitButton);
   record({ stage: 'submitButton', outcome: verifiedSubmit ? 'found' : 'missing', selectorIndex: verifiedSubmit?.selectorIndex });
@@ -514,19 +661,26 @@ async function prepareLaunch(
 async function checkLaunch(adapter: ProviderAdapter, invalidated: AbortSignal, useExistingDraft?: boolean): Promise<LaunchCheckResult & { steps: LaunchStep[] }> {
   const { steps, record } = collectLaunchSteps();
   const signal = AbortSignal.any([invalidated, AbortSignal.timeout(LAUNCH_CHECK_TIMEOUT_MS)]);
-  try {
+  const modelPicker = chatGptModelPicker(record);
+  const check = async (): Promise<LaunchCheckResult> => {
     if (active || classifyProviderPage(location.href, adapter.id).kind !== 'entry') {
       record({ stage: 'result', outcome: 'blocked' });
-      return { ready: false, detail: 'The check needs a new provider chat.', steps };
+      return { ready: false, detail: 'The check needs a new provider chat.' };
     }
-    const result = await prepareLaunch(adapter, LAUNCH_CHECK_QUERY, signal, record, { dryRun: true, useExistingDraft });
+    const result = await prepareLaunch(adapter, LAUNCH_CHECK_QUERY, signal, record, { dryRun: true, useExistingDraft }, modelPicker);
     record({ stage: 'result', outcome: result.ready ? 'dry_run_ready' : 'blocked' });
     return { ready: result.ready, detail: result.ready
-      ? `${result.researchMode === 'grok-expert' ? 'Expert mode and the cited-search draft' : `Research mode and the ${result.existingDraft ? 'existing' : 'sample'} draft`} verified. Stopped before Send.` : result.detail, steps };
-  } catch {
+      ? `${result.researchMode === 'grok-expert' ? 'Expert mode and the cited-search draft' : `Research mode and the ${result.existingDraft ? 'existing' : 'sample'} draft`} verified. Stopped before Send.` : result.detail };
+  };
+  const result = await check().catch((): LaunchCheckResult => {
     record({ stage: 'result', outcome: signal.aborted ? 'timed_out' : 'failed' });
-    return { ready: false, detail: signal.aborted ? 'The provider did not finish setup in time.' : 'The provider check could not finish setup.', steps };
-  }
+    return { ready: false, detail: signal.aborted ? 'The provider did not finish setup in time.' : 'The provider check could not finish setup.' };
+  });
+  // A check must not leave the account on a different model.
+  const restored = await modelPicker.restore(AbortSignal.any([invalidated, AbortSignal.timeout(MODEL_RESTORE_TIMEOUT_MS)]));
+  // Setup may have reported an earlier failed attempt.
+  const detail = result.detail.replace(` ${MODEL_NOT_RESTORED}`, '');
+  return { ...result, detail: restored ? detail : `${detail} ${MODEL_NOT_RESTORED}`, steps };
 }
 
 async function automate(run: ActiveRun, record: RecordLaunchStep): Promise<void> {
@@ -548,15 +702,16 @@ async function automate(run: ActiveRun, record: RecordLaunchStep): Promise<void>
     return;
   }
   const { composer, submit } = preparation;
-  const existingChatGptPlan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : null;
+  const existingChatGptPlan = adapter.id === 'chatgpt' ? latestChatGptCard() : null;
   run.submissionAttempted = true;
   record({ stage: 'result', outcome: 'ready_to_send' });
   if (submit) submit.click();
   else submitWithEnter(composer);
   const submitted = await waitFor(() => {
-    const chatgptPlan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : null;
+    const chatgptPlan = adapter.id === 'chatgpt' ? latestChatGptCard() : null;
     if (chatgptPlan && chatgptPlan !== existingChatGptPlan) return composer;
-    const editor = composer.isConnected ? composer : findElement(adapter.selectors.composer);
+    const editor = composer.isConnected ? composer
+      : findElement([...adapter.selectors.composer, ...adapter.selectors.composerFallback ?? []]);
     const text = editor ? currentText(editor) : '';
     const latestResponse = candidateResponseRoots(adapter).at(-1) ?? null;
     const streaming = findStreamingIndicator(adapter, latestResponse);
@@ -671,19 +826,30 @@ async function currentResponseSnapshot(
     }
   }
   const identity = { provider: adapter.id, activeRunId: active?.id, conversationKey: currentConversationKey };
-  if (adapter.id === 'chatgpt') {
-    const frames = chatGptPlanFrames();
-    if (frames.length > 1) throw new Error('Close duplicate ChatGPT research viewers before exporting.');
-    if (frames[0]) return { ...identity, pageUrl: location.href, domMarkdown: '', domCitations: [], reportFrameUrl: frames[0].src };
-  }
   const root = candidateResponseRoots(adapter).at(-1);
+  if (adapter.id === 'chatgpt') {
+    const card = latestChatGptCard();
+    // A message after the research card is a newer response than its report.
+    const answered = card && root && normalizeActivityText(root.textContent ?? '')
+      && card.compareDocumentPosition(root) & Node.DOCUMENT_POSITION_FOLLOWING;
+    if (card && !answered) {
+      return { ...identity, pageUrl: location.href, domMarkdown: '', domCitations: [], reportFrame: { token: await identifyChatGptCard(card) } };
+    }
+  }
   if (!root) throw new Error(`No ${adapter.label} response is available to copy.`);
-  const signal = AbortSignal.timeout(6500);
-  const report = adapter.id === 'claude' ? await claudeArtifactReport(root, signal)
-    : adapter.id === 'gemini' ? await geminiArtifactReport(root, signal) : root;
+  const signal = AbortSignal.timeout(EXPORT_TIMEOUT_MS);
+  const report = await openReport(adapter, root, signal);
   const reportSnapshot = createResponseSnapshot(report);
-  const additionalSources = adapter.id === 'gemini' && report !== root ? await geminiReportSources(report, signal)
-    : adapter.id === 'grok' ? await captureGrokResponseSources(grokSourcesControl(root), signal) ?? [] : [];
+  const sourceWarnings: string[] = [];
+  let additionalSources: DomCitation[] = [];
+  if (adapter.id === 'gemini' && report !== root) additionalSources = await geminiReportSources(report, signal, sourceWarnings);
+  const grokSourcesToggle = adapter.id === 'grok' ? grokSourcesControl(root) : null;
+  if (grokSourcesToggle) {
+    const listed = await captureGrokResponseSources(grokSourcesToggle, signal);
+    const trail = listed ? undefined : await captureGrokResearchTrail(document, grokSourcesToggle, 5000, signal);
+    additionalSources = listed?.sources ?? trailCitations(trail!);
+    sourceWarnings.push(...(listed ?? trail!).warnings);
+  }
   if (currentConversationKey && !conversationKeysMatch(currentConversationKey, normalizeConversationKey(location.href, adapter.id), adapter.id)) {
     throw new Error('The provider tab moved to a different conversation while opening its report.');
   }
@@ -694,6 +860,7 @@ async function currentResponseSnapshot(
     pageUrl: location.href,
     domMarkdown,
     domCitations: mergeCitationInventories(additionalSources, domCitationInventory(report, adapter, reportSnapshot)),
+    ...(sourceWarnings.length ? { sourceWarnings } : {}),
   };
 }
 
@@ -720,13 +887,10 @@ function isModalBlockedControl(control: HTMLElement, root: HTMLElement): boolean
     && Array.from(obscuringAncestors(control)).some((ancestor) => rootObscurers.has(ancestor));
 }
 
-function chatGptPlanFrames(): HTMLIFrameElement[] {
+function latestChatGptCard(): HTMLIFrameElement | null {
   return findAll([{ kind: 'css', value: 'iframe[title="Deep research" i]' }])
-    .filter((frame): frame is HTMLIFrameElement => frame.tagName === 'IFRAME' && isChatGptPlanUrl((frame as HTMLIFrameElement).src));
-}
-
-function findChatGptPlanFrame(): HTMLIFrameElement | null {
-  return chatGptPlanFrames()[0] ?? null;
+    .filter((frame): frame is HTMLIFrameElement => frame.tagName === 'IFRAME' && isChatGptPlanUrl((frame as HTMLIFrameElement).src))
+    .at(-1) ?? null;
 }
 
 function isClaudeReportComplete(root?: HTMLElement | null): boolean {
@@ -747,14 +911,22 @@ async function claudeArtifactReport(root: HTMLElement, signal: AbortSignal): Pro
       .find((element) => element.closest('[role="group"]')?.getAttribute('aria-label') === title);
     return markdown?.querySelector('h1, h2, h3, p, li') ? markdown : null;
   };
-  const existing = body();
-  if (existing) return existing;
   signal.throwIfAborted();
-  card.click();
-  const loaded = await waitFor(body, 5000, signal);
-  signal.throwIfAborted();
-  if (!loaded) throw new Error('Claude’s completed artifact did not open.');
+  if (!body()) card.click();
+  if (!await waitFor(body, 5000, signal)) {
+    signal.throwIfAborted();
+    throw new Error('Claude’s completed artifact did not open.');
+  }
+  // The panel can show its first paragraphs while the rest still loads.
+  const loaded = await waitForSettled(body, (report) => report.textContent, 1000, 5000, signal);
+  if (!loaded) throw new Error('Claude’s completed artifact closed before it could be read.');
   return loaded;
+}
+
+/** Claude and Gemini keep the full report in a panel beside the conversation. */
+async function openReport({ id }: ProviderAdapter, root: HTMLElement, signal: AbortSignal): Promise<HTMLElement> {
+  if (id === 'claude') return claudeArtifactReport(root, signal);
+  return id === 'gemini' ? geminiArtifactReport(root, signal) : root;
 }
 
 function isGrokReportComplete(root?: HTMLElement | null): boolean {
@@ -771,14 +943,20 @@ function grokSourcesControl(root: HTMLElement): HTMLElement | null {
     ? root.nextElementSibling.querySelector<HTMLElement>('[data-testid="conversation-response-sources"]') : null;
 }
 
+const GEMINI_COMPLETED_CARD = 'immersive-entry-chip gem-processing-card.completed';
+
 function geminiCompletedCard(root?: HTMLElement | null): HTMLElement | null {
-  return root?.querySelector<HTMLElement>('immersive-entry-chip gem-processing-card.completed') ?? null;
+  return Array.from(root?.querySelectorAll<HTMLElement>(GEMINI_COMPLETED_CARD) ?? []).at(-1) ?? null;
+}
+
+function geminiCardTitle(card: HTMLElement): string {
+  return normalizeActivityText(card.querySelector('.card-title')?.textContent ?? '');
 }
 
 async function geminiArtifactReport(root: HTMLElement, signal: AbortSignal): Promise<HTMLElement> {
   const card = geminiCompletedCard(root);
   if (!card) return root;
-  const title = normalizeActivityText(card.querySelector('.card-title')?.textContent ?? '');
+  const title = geminiCardTitle(card);
   if (!title) throw new Error('Gemini’s completed research card has no title.');
   const body = () => {
     const panels = [...document.querySelectorAll<HTMLElement>('deep-research-immersive-panel')].filter((panel) => (
@@ -789,35 +967,41 @@ async function geminiArtifactReport(root: HTMLElement, signal: AbortSignal): Pro
     const report = panels[0]!.querySelector<HTMLElement>('#extended-response-markdown-content[aria-busy="false"]');
     return report?.querySelector('h1, h2, p') ? report : null;
   };
-  const existing = body();
-  if (existing) return existing;
-  signal.throwIfAborted();
-  card.click();
-  const opened = await waitFor(body, 5000, signal);
+  // An open panel shows only a title, so it can belong to an earlier report with the same one.
+  const shared = Array.from(document.querySelectorAll<HTMLElement>(GEMINI_COMPLETED_CARD))
+    .filter((item) => geminiCardTitle(item) === title).length > 1;
+  let opened = shared ? null : body();
+  // The first click can close the panel of the report that is already open.
+  for (let attempt = 0; attempt < (shared ? 2 : 1) && !opened; attempt += 1) {
+    signal.throwIfAborted();
+    card.click();
+    opened = shared ? await waitForSettled(body, (report) => report.textContent, 1000, 3000, signal) : await waitFor(body, 5000, signal);
+  }
   signal.throwIfAborted();
   if (!opened) throw new Error('Gemini’s completed research report did not open.');
   return opened;
 }
 
-async function geminiReportSources(report: HTMLElement, signal: AbortSignal) {
-  const panel = report.closest<HTMLElement>('deep-research-immersive-panel');
-  const lists = panel?.querySelector('deep-research-source-lists');
-  if (!lists) return [];
+async function geminiReportSources(report: HTMLElement, signal: AbortSignal, warnings: string[]): Promise<DomCitation[]> {
+  const lists = () => report.closest('deep-research-immersive-panel')?.querySelector('deep-research-source-lists');
+  let toggle: HTMLElement | null = null;
   const read = () => {
-    const sources = lists.querySelector<HTMLElement>('.used-sources');
-    return sources && sourceLinkInventory(sources, 'a[href^="http"]');
+    const used = lists()?.querySelector<HTMLElement>('.used-sources');
+    const sources = used ? sourceLinkInventory(used) : [];
+    if (sources.length) return sources;
+    if (!toggle) {
+      toggle = lists()?.querySelector<HTMLElement>('[data-test-id="used-sources-button"] button[aria-expanded="false"]') ?? null;
+      toggle?.click();
+    }
+    return null;
   };
-  const existing = read();
-  if (existing?.length) return existing;
-  const toggle = lists.querySelector<HTMLElement>('[data-test-id="used-sources-button"] button[aria-expanded="false"]');
-  toggle?.click();
   try {
-    return await waitFor(() => {
-      const sources = read();
-      return sources?.length ? sources : null;
-    }, 1000, signal) ?? [];
+    const sources = await waitForSettled(read, (found) => found.length, 300, 4000, signal);
+    if (!sources) warnings.push('Gemini’s source list did not load, so this report can be missing sources.');
+    return sources ?? [];
   } finally {
-    if (toggle?.isConnected && toggle.getAttribute('aria-expanded') === 'true') toggle.click();
+    const opened = toggle as HTMLElement | null;
+    if (opened?.isConnected && opened.getAttribute('aria-expanded') === 'true') opened.click();
   }
 }
 
@@ -969,15 +1153,21 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
       throw new Error('Cannot capture an unverified or different provider conversation.');
     }
     const { id: provider } = capturingRun.adapter;
-    const reportRoot = provider === 'claude' ? await claudeArtifactReport(root, capturingRun.abort.signal)
-      : provider === 'gemini' ? await geminiArtifactReport(root, capturingRun.abort.signal) : root;
+    const sourceWarnings: string[] = [];
+    const reportRoot = await openReport(capturingRun.adapter, root, capturingRun.abort.signal).catch((error: unknown) => {
+      assertCurrent(capturingRun);
+      capturingRun.reportOpenFailures += 1;
+      if (capturingRun.reportOpenFailures < MAX_REPORT_OPEN_ATTEMPTS) throw error;
+      sourceWarnings.push(`${capturingRun.adapter.label}’s full report did not open, so this is only its reply in the conversation.`);
+      return root;
+    });
     assertCurrent(capturingRun);
     if (pageIdentity.kind === 'conversation' && !conversationKeysMatch(pageIdentity.key,
       normalizeConversationKey(location.href, capturingRun.adapter.id), capturingRun.adapter.id)) {
       throw new Error('The provider conversation changed while opening its report.');
     }
     const initialSnapshot = createResponseSnapshot(reportRoot);
-    const before = mergeCitationInventories(provider === 'gemini' && reportRoot !== root ? await geminiReportSources(reportRoot, capturingRun.abort.signal) : [],
+    const before = mergeCitationInventories(provider === 'gemini' && reportRoot !== root ? await geminiReportSources(reportRoot, capturingRun.abort.signal, sourceWarnings) : [],
       domCitationInventory(reportRoot, capturingRun.adapter, initialSnapshot));
     const title = initialSnapshot.content.querySelector('h1, h2, h3')?.textContent?.trim();
     await capturingRun.reporter.idle();
@@ -996,8 +1186,11 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
     }
     let after = before;
     const grokSources = provider === 'grok' ? await captureGrokResponseSources(grokSourcesControl(root), capturingRun.abort.signal) : undefined;
-    if (grokSources?.length) after = mergeCitationInventories(grokSources, before);
-    const researchTrail = provider === 'grok' && !grokSources?.length
+    if (grokSources) {
+      after = mergeCitationInventories(grokSources.sources, before);
+      sourceWarnings.push(...grokSources.warnings);
+    }
+    const researchTrail = provider === 'grok' && !grokSources
       ? await captureGrokResearchTrail(document, toggle, 5000, capturingRun.abort.signal)
       : undefined;
     if (capturingRun.adapter.id !== 'grok' && toggle && shouldOpenSourceToggle(toggle)) {
@@ -1036,7 +1229,8 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
         researchTrail,
         title,
         copyControlObserved,
-        ...(reportRoot === root && !grokSources?.length ? {} : { domOnly: true }),
+        ...(reportRoot === root ? {} : { domOnly: true }),
+        ...(sourceWarnings.length ? { sourceWarnings } : {}),
       });
       applyProviderState(capturingRun, response?.providerState ?? {
         status: 'capturing',
@@ -1081,7 +1275,7 @@ function inspectPage(): void {
     reportEventually('interrupted', 'Provider tab navigated away.');
     return;
   }
-  if (active.captureInFlight || active.automationInFlight || isSetupProviderStatus(active.status)) return;
+  if (active.captureInFlight || active.automation || isSetupProviderStatus(active.status)) return;
   const now = Date.now();
   const researchTimeoutDue = active.researchTimedOutAt === undefined
     && active.status === 'researching' && active.submittedAt !== undefined
@@ -1120,6 +1314,13 @@ function inspectPage(): void {
     return;
   }
   active.navigationReported = false;
+  if (adapter.id === 'chatgpt' && active.status === 'manual_required' && active.submittedAt === undefined
+    && pageIdentity.kind === 'conversation' && latestChatGptCard()) {
+    // The query was sent by hand after setup stopped, so the card belongs to this run.
+    active.submissionAttempted = true;
+    reportEventually('researching', undefined, now);
+    return;
+  }
 
   const candidateRoots = candidateResponseRoots(adapter);
   const finalRoots = completedResponseRootsForCandidates(adapter, candidateRoots);
@@ -1388,10 +1589,19 @@ function stopRun(run: ActiveRun): void {
   if (active === run) stopMonitoring();
 }
 
-async function runAutomation(run: ActiveRun): Promise<void> {
-  if (run.automationInFlight || run.submissionAttempted || run.manualSetupRequired || run.stopped || run.captureSent
-    || !isSetupProviderStatus(run.status)) return;
-  run.automationInFlight = true;
+function runAutomation(run: ActiveRun): Promise<void> {
+  // A repeated start waits for the setup in progress, so the provider's tab stays in front until it ends.
+  if (!run.automation && !run.submissionAttempted && !run.manualSetupRequired && !run.stopped && !run.captureSent
+    && isSetupProviderStatus(run.status)) {
+    run.automation = traceAutomation(run).finally(() => {
+      run.automation = undefined;
+      if (active === run) beginMonitoring();
+    });
+  }
+  return run.automation ?? Promise.resolve();
+}
+
+async function traceAutomation(run: ActiveRun): Promise<void> {
   const { steps, record } = collectLaunchSteps();
   record({ stage: 'attachment', outcome: 'found' });
   try { await automate(run, record); }
@@ -1404,8 +1614,6 @@ async function runAutomation(run: ActiveRun): Promise<void> {
     throw error;
   }
   finally {
-    run.automationInFlight = false;
-    if (active === run) beginMonitoring();
     void sendContentMessage({ type: 'content:launch-trace', runId: run.id, provider: run.adapter.id, steps });
   }
 }
@@ -1439,14 +1647,16 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
   const existingRoots = completedResponseRootsForCandidates(adapter, existingCandidates);
   const latestExistingResponse = existingCandidates.at(-1) ?? null;
   const streaming = findStreamingIndicator(adapter, latestExistingResponse);
-  const plan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
+  const plan = adapter.id === 'chatgpt' ? latestChatGptCard() : adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
   const setup = isSetupProviderStatus(event.status);
+  // Whatever this chat already holds belongs to the run, so only its new-chat page needs a baseline.
+  const chatAlreadyStarted = setup && !event.resumeOnly && classifyProviderPage(location.href, adapter.id).kind === 'conversation';
   const providerReportObserved = adapter.id === 'claude' ? isClaudeReportComplete(latestExistingResponse)
     : adapter.id === 'gemini' ? Boolean(geminiCompletedCard(latestExistingResponse))
     : adapter.id === 'grok' && isGrokReportComplete(latestExistingResponse);
   const resumedSubmissionConfirmed = !setup && event.status === 'submitting'
     && (Boolean(streaming) || Boolean(plan) || providerReportObserved);
-  const resumeExistingResponse = (!setup && event.status !== 'submitting') || resumedSubmissionConfirmed;
+  const resumeExistingResponse = (!setup && event.status !== 'submitting') || resumedSubmissionConfirmed || chatAlreadyStarted;
   const latestExistingIsCompleted = latestExistingResponse !== null && existingRoots.includes(latestExistingResponse);
   const run: ActiveRun = {
     id: event.runId, adapter,
@@ -1458,12 +1668,11 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
     researchTimedOutAt: event.researchTimedOutAt,
     conversationKey: normalizeConversationKey(event.conversationKey, adapter.id),
     captureSent: event.captureAccepted === true,
-    stopped: false, abort: new AbortController(), captureInFlight: false, captureFailureCount: 0, captureRetryAt: 0,
+    stopped: false, abort: new AbortController(), captureInFlight: false, captureFailureCount: 0, captureRetryAt: 0, reportOpenFailures: 0,
     finalResponseBaseline: createFinalResponseBaseline(
       resumeExistingResponse && latestExistingIsCompleted ? [] : existingRoots,
     ),
     copyButtonBaseline: new Set(resumeExistingResponse ? [] : findAll(adapter.selectors.copyButton, document, HOVER_COPY_VISIBILITY)),
-    automationInFlight: false,
     submissionAttempted: !setup,
     manualSetupRequired: false,
     timeoutActivity: { phase: 'hydrating' },
@@ -1487,6 +1696,12 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
   observeConversation(run);
   if (isTerminalProviderStatus(event.status)) { stopRun(run); return; }
   beginMonitoring();
+  if (chatAlreadyStarted) {
+    run.manualSetupRequired = true;
+    if (run.status === 'pending') await report('opening');
+    reportEventually('manual_required', CHAT_ALREADY_STARTED);
+    return;
+  }
   if (!setup || event.resumeOnly) {
     if (event.status === 'submitting' && !run.captureSent) {
       if (resumedSubmissionConfirmed) reportEventually('researching', undefined, Date.now());
@@ -1515,12 +1730,12 @@ export default defineContentScript({
         return checkLaunch(ADAPTERS[provider], invalidated.signal, message.useExistingDraft);
       }
       if (message.type === 'chatgpt:check-plan-owner' && provider === 'chatgpt') {
-        if (!active || active.id !== message.runId || active.stopped || active.captureSent || !active.submissionAttempted) return false;
+        if (!active || active.id !== message.runId || active.stopped || active.captureSent || !active.submissionAttempted) return undefined;
         const page = observeConversation(active);
         if (page.kind !== 'conversation' || !conversationKeysMatch(active.conversationKey, page.key, provider)
-          || !conversationKeysMatch(page.key, message.conversationKey, provider)) return false;
-        if (message.reportFrameUrl === undefined) return !!findChatGptPlanFrame();
-        return chatGptPlanFrames().filter((frame) => frame.src === message.reportFrameUrl).length === 1;
+          || !conversationKeysMatch(page.key, message.conversationKey, provider)) return undefined;
+        const card = latestChatGptCard();
+        return card ? identifyChatGptCard(card) : undefined;
       }
       if (message.type === 'content:start' && message.provider === provider) {
         const attachment = start(message).catch((error) => console.error('Provider startup could not finish.', error));

@@ -2,7 +2,7 @@
   "name": "deep-research-fan-out",
   "description": "Run deep research across ChatGPT, Claude, Gemini, and Grok.",
   "private": true,
-  "version": "0.1.9",
+  "version": "0.1.10",
   "type": "module",
   "scripts": {
     "dev": "wxt -b chrome --mv3",
@@ -15,7 +15,7 @@
     "zip:firefox": "wxt zip -b firefox --mv2",
     "compile": "tsc --noEmit",
     "test": "vitest run",
-    "test:browser": "pnpm zip:chrome && node --test tests/browser/provider-launch.test.mjs",
+    "test:browser": "pnpm zip:chrome && node --test tests/browser/provider-launch.test.mjs tests/browser/firefox-insertion.test.mjs",
     "test:watch": "vitest",
     "lint:firefox": "web-ext lint --source-dir .output/firefox-mv2",
     "validate:manifests": "node scripts/validate-manifests.mjs",

@@ -1,12 +1,13 @@
 import { ADAPTERS } from '@/src/adapters';
-import { CHATGPT_PLAN_MATCH, isChatGptPlanUrl } from '@/src/chatgpt-plan';
-import { contentToMarkdown, createResponseSnapshot, domCitationInventory, normalizeVisibleText } from '@/src/dom-capture';
+import { acceptChatGptCardToken, CHATGPT_PLAN_MATCH, isChatGptPlanUrl } from '@/src/chatgpt-plan';
+import { contentToMarkdown, createResponseSnapshot, domCitationInventory, normalizeVisibleText, sourceLinkTitle } from '@/src/dom-capture';
 import { sendRequest, type BackgroundEvent } from '@/src/messages';
 import { isVisible } from '@/src/selectors';
 import type { DomCitation } from '@/src/types';
 
 const REPORT_PAGE = '[class^="_reportPage_"], [class*=" _reportPage_"]';
 const INLINE_CITATION = 'sup[data-citation-index][data-citation-interactive="true"]';
+const CITATION_ATTEMPTS = 3;
 
 function reportIsComplete(main?: HTMLElement): main is HTMLElement {
   return Boolean(main && /^Research completed\b/i.test(main.innerText.trim())
@@ -18,9 +19,16 @@ function reportSourcesTab(main: HTMLElement): HTMLButtonElement | undefined {
     .find((tab) => isVisible(tab) && normalizeVisibleText(tab.innerText) === 'Sources');
 }
 
+/** Reads what the report's Sources panel offers. Some numbers can stay without a source. */
 async function readNumberedCitations(main: HTMLElement, indexes: Set<string>) {
-  const sources = new Map<string, { url: string; title: string }>();
-  if (!indexes.size) return sources;
+  const sources = new Map<string, { url: string; title?: string }>();
+  for (let attempt = 0; attempt < CITATION_ATTEMPTS && sources.size < indexes.size && main.isConnected; attempt += 1) {
+    await readSourcesPanel(main, indexes, sources);
+  }
+  return sources;
+}
+
+async function readSourcesPanel(main: HTMLElement, indexes: Set<string>, sources: Map<string, { url: string; title?: string }>): Promise<void> {
   if (!reportSourcesTab(main)) {
     [...main.querySelectorAll<HTMLButtonElement>('button[aria-label="Sources and activity"]')]
       .find((button) => isVisible(button))?.click();
@@ -39,14 +47,12 @@ async function readNumberedCitations(main: HTMLElement, indexes: Set<string>) {
       for (const row of pane.querySelectorAll('button[aria-label^="Open source "]')) {
         const index = row.getAttribute('aria-label')?.match(/^Open source (\d+)$/)?.[1];
         const link = row.querySelector<HTMLAnchorElement>('a[href^="http"]');
-        if (index && indexes.has(index) && link) sources.set(index, { url: link.href, title: normalizeVisibleText(link.innerText) });
+        if (index && indexes.has(index) && link) sources.set(index, { url: link.href, title: sourceLinkTitle(link) });
       }
     }
-    if (sources.size === indexes.size || Date.now() >= deadline) break;
+    if (sources.size === indexes.size || Date.now() >= deadline) return;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  if (!sources.size) throw new Error('ChatGPT’s numbered citations did not load.');
-  return sources;
 }
 
 async function readChatGptCompletedReport(main: HTMLElement) {
@@ -67,7 +73,11 @@ async function readChatGptCompletedReport(main: HTMLElement) {
     for (const marker of snapshot.content.querySelectorAll(INLINE_CITATION)) {
       const index = marker.getAttribute('data-citation-index')!;
       const source = numbered.get(index);
-      if (!source) continue;
+      if (!source) {
+        // A bare number would read as part of the sentence, or as a different reference.
+        marker.remove();
+        continue;
+      }
       const anchor = marker.ownerDocument.createElement('a');
       anchor.href = source.url;
       anchor.textContent = index;
@@ -80,7 +90,10 @@ async function readChatGptCompletedReport(main: HTMLElement) {
     return contentToMarkdown(snapshot.content);
   }).join('\n\n').trim();
   if (!domMarkdown) return;
-  return { title, domMarkdown, domCitations };
+  const missing = indexes.size - numbered.size;
+  return { title, domMarkdown, domCitations, ...(missing ? {
+    sourceWarnings: [`ChatGPT did not show the source for ${missing} of ${indexes.size} numbered citations, so those numbers were removed.`],
+  } : {}) };
 }
 
 function appMain(): HTMLElement | undefined {
@@ -110,14 +123,21 @@ export default defineContentScript({
       reportRead ??= readChatGptCompletedReport(main).finally(() => { reportRead = undefined; });
       return reportRead;
     }
-    const readReport = (event: BackgroundEvent) => {
-      if (event.type !== 'chatgpt:read-plan-report' || event.frameUrl !== location.href || ctx.isInvalid) return;
+    let cardToken: string | undefined;
+    ctx.addEventListener(window, 'message', (event) => {
+      cardToken = acceptChatGptCardToken(event, ADAPTERS.chatgpt.origin) ?? cardToken;
+    });
+    const answer = (event: BackgroundEvent) => {
+      // Every frame in the tab gets these events, so only the card they name can reply.
+      if (ctx.isInvalid || !('token' in event) || event.token !== cardToken) return;
+      if (event.type === 'chatgpt:confirm-card') return Promise.resolve(true);
       return readReportOnce().then((report) => report ?? null);
     };
-    browser.runtime.onMessage.addListener(readReport);
-    ctx.onInvalidated(() => browser.runtime.onMessage.removeListener(readReport));
+    browser.runtime.onMessage.addListener(answer);
+    ctx.onInvalidated(() => browser.runtime.onMessage.removeListener(answer));
     let checkingStart = false;
     let checkingReport = false;
+    let previousMarkdown: string | undefined;
     const startTimer = ctx.setInterval(() => { void checkStart(); }, 300);
     const reportTimer = ctx.setInterval(() => { void checkReport(); }, 2_000);
     ctx.setTimeout(() => clearInterval(startTimer), 90_000);
@@ -146,6 +166,10 @@ export default defineContentScript({
         if (check.chatgptReport !== 'ready' || ctx.isInvalid) return;
         const report = await readReportOnce();
         if (!report) return;
+        // The report can still be filling in when its header says it is complete.
+        const settled = report.domMarkdown === previousMarkdown;
+        previousMarkdown = report.domMarkdown;
+        if (!settled) return;
         const response = await sendRequest({ type: 'chatgpt:completed-plan-report', ...report });
         if (response?.ok && (response.chatgptReport === 'accepted' || response.chatgptReport === 'denied')) clearInterval(reportTimer);
       } catch { /* The frame or extension worker can be reloading. */ }

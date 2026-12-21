@@ -15,6 +15,10 @@ Grok captures the complete Sources sidebar into a search index and globally dedu
 
 Use **Copy current** or **Download current** in the side panel to export Markdown with available references. For a report already open in a provider tab, use **Copy current response** or **Download current Markdown** from the page’s context menu. These actions can export from an open conversation after an extension reload.
 
+ChatGPT shows its research report in an embedded frame, and the browser may leave these actions out of the menu when you right-click the report itself. Use the side panel buttons, or right-click the conversation outside the report. If a conversation holds several research reports, the latest one is exported, unless a newer answer follows it.
+
+If a source list, citation or report panel does not load, the text that was captured is still saved. The file then names what is missing under **Source capture warning**, and the run marks that report as degraded.
+
 ## Research and file status
 
 A run finishes when every provider has a stored outcome. **Copy** works as soon as a report is available. The panel tracks files separately. **Retry report** processes retained text for just that provider. A retry accepted before the first completion delays the summary. A later retry keeps the original completion time. **Re-run query** starts a separate run.
@@ -31,7 +35,11 @@ Open **Local diagnostics** below the run history. Match the eight-character run 
 
 For a launch problem, choose a provider and select **Test provider setup**. The check opens a fresh tab, selects research mode when available, and verifies a built-in sample in the composer. If the provider restores a draft, select **Use a synced draft when present** to verify its text without replacing it. Every check stops before Send. Use the check ID to find its trace, or select **Open test tab** to inspect the provider. Launch traces show the adapter version, matched selectors, draft insertion outcomes and the stage that blocked submission.
 
-The browser briefly activates each provider tab during setup so its editor and Send control can load. Research runs in parallel after submission.
+The browser briefly activates each provider tab during setup so its editor and Send control can load. Research runs in parallel after submission. If a provider does not finish setup within 45 seconds, the next provider gets its turn.
+
+A research run replaces any text that the provider restored in the composer. Only **Test provider setup** leaves an existing draft in place.
+
+ChatGPT can hide Deep research at higher reasoning levels. The extension then switches the model picker to Instant. A setup check switches your model back afterwards, as does a run that still cannot find Deep research. If that fails, the result tells you to choose your model again.
 
 For ChatGPT conversations launched by the extension, the Start button in the Deep Research plan is clicked automatically once the plan appears.
 
@@ -63,7 +71,7 @@ pnpm zip
 
 Load `.output/chrome-mv3` as an unpacked Chrome extension. WXT launches a temporary Firefox profile for `pnpm dev:firefox`; production Firefox packages must be signed by AMO.
 
-Run `pnpm exec playwright install chromium` and `pnpm test:browser` to verify the Chromium ZIP. The tests use a temporary browser profile and local HTTPS fixtures for provider launch, missing controls, and draft insertion. They do not use provider accounts.
+Run `pnpm exec playwright install chromium firefox` and `pnpm test:browser` to verify the Chromium ZIP and draft insertion in Firefox. The Chromium tests use a temporary browser profile and local HTTPS fixtures for provider launch, missing controls, draft insertion, and report capture. They do not use provider accounts. Set `CHROMIUM_EXECUTABLE` or `FIREFOX_EXECUTABLE` to use another browser build.
 
 ## Architecture
 

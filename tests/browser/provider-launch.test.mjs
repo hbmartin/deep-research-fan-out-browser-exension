@@ -49,17 +49,22 @@ async function openFixtureBrowser(t) {
     provider, await readFile(join(fixtureDir, `${provider}.html`), 'utf8'),
   ])));
   let scenario = 'supported';
+  let held = [];
   server = createServer({ key: await readFile(key), cert: await readFile(cert) }, (request, response) => {
     if (request.headers.host === planHost) return response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(planMarkup);
     const provider = providers.get(request.headers.host);
     if (!provider) return response.writeHead(404).end();
     if (request.url === '/fixture.js') return response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(script);
+    if (scenario === 'stuck' && provider === 'chatgpt') return held.push(() => send(provider, response));
+    send(provider, response);
+  });
+  const send = (provider, response) => {
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(
       `<!doctype html><meta charset="utf-8"><title>${provider} fixture</title>
       <style>[contenteditable] { min-height: 24px } gem-menu-item, [role=menuitemcheckbox] { display: block }</style>
       <body data-provider="${provider}" data-scenario="${scenario}">${markup.get(provider)}<script src="/fixture.js"></script></body>`,
     );
-  });
+  };
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   const endpoint = `127.0.0.1:${server.address().port}`;
   const hostRules = [...providers.keys(), planHost].map((host) => `MAP ${host} ${endpoint}`).concat('MAP * ~NOTFOUND').join(',');
@@ -76,7 +81,11 @@ async function openFixtureBrowser(t) {
   const worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
   const panel = browser.pages()[0] ?? await browser.newPage();
   await panel.goto(`chrome-extension://${new URL(worker.url()).hostname}/sidepanel.html`);
-  return { browser, panel, version, useScenario: (value) => { scenario = value; } };
+  return {
+    browser, panel, version,
+    useScenario: (value) => { scenario = value; },
+    releasePages: () => { for (const respond of held.splice(0)) respond(); },
+  };
 }
 
 function diagnostics(panel) {
@@ -126,8 +135,10 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
     assert.equal(state.draft, sample);
     assert.equal(state.paste, provider === 'chatgpt' ? 0 : 1);
     assert.equal(state.voice, 0);
-    assert.equal(trace.at(-1).launch.outcome, 'dry_run_ready');
+    assert.equal(trace.at(-1).launch.outcome, provider === 'chatgpt' ? 'restored' : 'dry_run_ready');
     if (provider === 'chatgpt') {
+      assert.deepEqual(state.picker, { model: 'Astra', level: 2 });
+      assert.ok(trace.some((event) => event.launch.outcome === 'dry_run_ready'));
       assert.ok(trace.some((event) => event.launch.stage === 'modePrerequisite' && event.launch.outcome === 'confirmed'));
     }
     if (provider === 'gemini') {
@@ -138,6 +149,11 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
   }
   assert.equal(await editor.inputValue(), 'Unsaved side-panel draft');
   assert.deepEqual(await panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs), []);
+
+  useScenario('closing-picker');
+  const reopened = await dryRun('chatgpt', 'Stopped before Send');
+  assert.equal(reopened.state.mode, true);
+  assert.deepEqual(reopened.state.picker, { model: 'Astra', level: 2 });
 
   useScenario('duplicated-sample');
   const repaired = await dryRun('chatgpt', 'Sample draft verified');
@@ -306,6 +322,7 @@ test('ChatGPT starts the owned plan once and captures only the completed embedde
   const chatgptRun = () => panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs?.[0]?.providerRuns?.chatgpt);
   assert.equal((await chatgptRun())?.status, 'researching');
 
+  // A second card with the same address replaces the first one as the run's report.
   await tab.evaluate(() => {
     const frame = document.querySelector('iframe[title="Deep research"]');
     frame.after(frame.cloneNode());
@@ -318,21 +335,22 @@ test('ChatGPT starts the owned plan once and captures only the completed embedde
   assert.equal(await card(tab, 1).getByRole('main').getAttribute('data-starts'), '0');
   assert.equal(await card(unowned).getByRole('main').getAttribute('data-starts'), '0');
 
-  const renderReport = (frame, complete) => frame.getByRole('main').evaluate((main, done) => {
+  const renderReport = (frame, { complete = true, title, sources } = {}) => frame.getByRole('main').evaluate((main, options) => {
+    if (options.sources) main.dataset.sources = options.sources;
     main.dispatchEvent(new Event('fixture:render-report'));
-    if (done) main.dispatchEvent(new Event('fixture:complete-report'));
-  }, complete);
-  await renderReport(card(tab), false);
-  await renderReport(card(tab, 1), true);
-  await renderReport(card(unowned), true);
-  await delay(2500);
+    if (options.title) main.querySelector('h1').textContent = options.title;
+    if (options.complete) main.dispatchEvent(new Event('fixture:complete-report'));
+  }, { complete, title, sources });
+  await renderReport(card(tab), { title: 'An older report' });
+  await renderReport(card(tab, 1), { complete: false });
+  await renderReport(card(unowned));
+  await delay(4500);
   assert.equal((await chatgptRun())?.status, 'researching');
-  assert.equal(await card(tab, 1).getByRole('tab', { name: 'Sources' }).count(), 0);
+  assert.equal(await card(tab).getByRole('tab', { name: 'Sources' }).count(), 0);
   assert.equal(await card(unowned).getByRole('tab', { name: 'Sources' }).count(), 0);
   assert.equal((await diagnostics(panel)).events.filter((event) => event.provider === 'chatgpt' && event.event === 'capture.accept').length, 0);
 
-  await tab.locator('iframe[title="Deep research"]').nth(1).evaluate((frame) => frame.remove());
-  await card(tab).getByRole('main').evaluate((main) => main.dispatchEvent(new Event('fixture:complete-report')));
+  await card(tab, 1).getByRole('main').evaluate((main) => main.dispatchEvent(new Event('fixture:complete-report')));
   const captureDeadline = Date.now() + 12_000;
   let provider = await chatgptRun();
   while (provider?.status !== 'complete' && Date.now() < captureDeadline) {
@@ -366,11 +384,73 @@ test('ChatGPT starts the owned plan once and captures only the completed embedde
   ]);
   assert.equal((await diagnostics(panel)).events.filter((event) => event.provider === 'chatgpt' && event.event === 'capture.accept').length, 1);
 
-  const downloaded = await panel.evaluate(async () => {
+  assert.equal(provider.degraded, false);
+
+  const download = () => panel.evaluate(async () => {
+    const before = (await chrome.downloads.search({ state: 'complete' })).map(({ id }) => id);
     const runId = (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs[0].id;
-    return chrome.runtime.sendMessage({ type: 'provider:download-current', runId, provider: 'chatgpt' });
+    const response = await chrome.runtime.sendMessage({ type: 'provider:download-current', runId, provider: 'chatgpt' });
+    if (!response.ok) return response;
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const [item] = (await chrome.downloads.search({ state: 'complete' })).filter(({ id }) => !before.includes(id));
+      if (item) return { path: item.filename };
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return { error: 'The download did not finish.' };
   });
-  assert.deepEqual(downloaded, { ok: true });
-  await panel.waitForFunction(async () => (await chrome.downloads.search({ state: 'complete' }))
-    .some((item) => item.filename.endsWith('chatgpt-bicycle-commuting-evidence.md')));
+  const exported = async () => {
+    const { path, error } = await download();
+    assert.ok(path, error);
+    return { path, text: await readFile(path, 'utf8') };
+  };
+  const complete = await exported();
+  // With some Chromium builds, Playwright stores the file under a generated name.
+  if (!complete.path.includes('playwright-artifacts')) assert.ok(complete.path.endsWith('chatgpt-bicycle-commuting-evidence.md'), complete.path);
+  assert.match(complete.text, /\[1\]\(https:\/\/example.org\/numbered-citation\)/);
+
+  // A report without its citation panel still exports, and says what is missing.
+  await renderReport(card(tab, 1), { sources: 'missing' });
+  const partial = (await exported()).text;
+  assert.match(partial, /travel-time reliability\.\n/);
+  assert.match(partial, /Source capture warning:.*1 of 1 numbered citations/);
+
+  await renderReport(card(tab, 1), { complete: false });
+  assert.match((await download()).error, /has not finished/);
+
+  await tab.evaluate(() => document.getElementById('research').insertAdjacentHTML('beforeend',
+    '<div data-message-author-role="assistant"><p>A follow-up answer about winter commuting.</p></div>'));
+  assert.match((await exported()).text, /^A follow-up answer about winter commuting\./);
+});
+
+test('a run replaces leftover drafts and is not blocked by a provider that never loads', { timeout: 90_000 }, async (t) => {
+  const { browser, panel, useScenario, releasePages } = await openFixtureBrowser(t);
+  const startRun = async () => {
+    await panel.getByLabel('Research query').fill(query);
+    await panel.getByRole('button', { name: 'Run deep research', exact: true }).click();
+  };
+  const sent = async (names, timeoutMs) => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const tabs = providerTabs(browser);
+      const states = await Promise.all(names.map(async (name) => [name, tabs.get(name) && await readFixture(tabs.get(name)).catch(() => undefined)]));
+      if (states.every(([, state]) => state?.sent?.length)) return new Map(states);
+      assert.ok(Date.now() < deadline, `A provider did not send the query: ${JSON.stringify(states)}`);
+      await delay(200);
+    }
+  };
+  const all = [...providers.values()];
+
+  useScenario('leftover-draft');
+  await startRun();
+  for (const [name, state] of await sent(all, 30_000)) {
+    assert.deepEqual(state.sent, [{ text: query, mode: true }], `${name} ${JSON.stringify(state)}`);
+  }
+  await Promise.all([...providerTabs(browser).values()].map((tab) => tab.close()));
+
+  useScenario('stuck');
+  await startRun();
+  await sent(['claude', 'gemini', 'grok'], 30_000);
+  useScenario('supported');
+  releasePages();
+  for (const state of (await sent(['chatgpt'], 30_000)).values()) assert.deepEqual(state.sent, [{ text: query, mode: true }]);
 });

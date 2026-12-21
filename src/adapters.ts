@@ -18,7 +18,6 @@ export interface ProviderAdapter {
   entryUrl: string;
   entryPathPatterns: readonly RegExp[];
   conversationPathPatterns: readonly RegExp[];
-  composerKind: 'contenteditable' | 'textarea';
   draftInsertion?: 'native-first';
   confirmModeInMenu?: boolean;
   submitStrategy: 'button' | 'enter';
@@ -32,6 +31,8 @@ export interface ProviderAdapter {
   unavailableResearchMessage?: string;
   selectors: {
     composer: SelectorChain;
+    /** A plain text box some layouts use. Pages can also show one while the editor loads, so try it last. */
+    composerFallback?: SelectorChain;
     submitButton: SelectorChain;
     modeEntry: SelectorChain;
     modeSubmenu?: SelectorChain;
@@ -57,16 +58,20 @@ const progressOpening = String.raw`(?:i(?:['’]ll| will| am going to| am|['’]
 const progressFollowup = String.raw`(?:(?:(?:this|that|it|the (?:research|search|process))\s+(?:may|might|can|could|will|should)\s+take\b|i(?:['’]ll| will)\s+(?:let you know|update you|return|be back)\b|please\s+(?:wait|hold on)\b)[^.!?…]{0,160}[.!?…]*)`;
 const commonProgressResponse = new RegExp(`^${progressOpening}(?:\\s+[^.!?…]{0,200})?\\s*[.!?…]*(?:\\s+${progressFollowup})?$`, 'i');
 const commonQuotaResponse = /^(?:(?:sorry|unfortunately)[,.!]?\s*)?(?:(?:you(?:'ve| have)?|your account has)\s+)?(?:reached|hit|exceeded)\s+(?:your\s+)?(?:(?:deepsearch|deep research|research|usage)\s+)?limit\b|^(?:your\s+)?(?:deepsearch|deep research|research|usage)\s+limit\s+(?:has been\s+)?(?:reached|exceeded)\b|^(?:deepsearch|deep research|research)\s+(?:is\s+)?unavailable\b|^upgrade\b.{0,80}\b(?:deepsearch|deep research|research)\b/i;
+/** Labels can run into the description that follows them, so match only how they start. */
+const menuOptions = (name: RegExp): SelectorChain => (['menuitemcheckbox', 'menuitemradio', 'menuitem'] as const)
+  .map((role) => ({ kind: 'aria', role, name }));
+const stopResponse = /^stop(?:(?:\s+(?!reading|speaking|playing|recording)\w+){0,3}\s+(?:generati(?:ng|on)|response|research(?:ing)?|streaming))?$/i;
 const commonCopyButton: SelectorChain = [{ kind: 'aria', role: 'button', name: /^(?:copy|copy response)$/i, pick: 'last' }];
 const streamingDuration = DURATION_PATTERN;
 const streamingActivity = String.raw`(?:(?:reading|searching|reviewing|analy[sz]ing|browsing|checking|visiting|summari[sz]ing|collecting|consulting)\s+(?:the\s+)?(?:web|sites?|sources?|pages?|results?|documents?))`;
 const streamingSuffix = String.raw`(?:\s*(?:…|\.{1,3})|\s+(?:[·•—-]\s*)?(?:\d+\s+sources?|${streamingDuration}|${streamingActivity}))?`;
 
 export const GROK_MODEL_PICKER: SelectorChain = [{ kind: 'css', value: 'button[aria-haspopup="menu"][aria-label^="Model: " i]' }];
-export const GROK_EXPERT_OPTION: SelectorChain = [{ kind: 'aria', role: 'menuitemcheckbox', name: 'Expert' }];
+export const GROK_EXPERT_OPTION: SelectorChain = menuOptions(/^expert/i);
 export const GROK_EXPERT_SELECTED: SelectorChain = [{ kind: 'css', value: 'button[aria-label="Model: Expert" i][aria-expanded="false"]' }];
 export const GROK_STOP_CONTROL: SelectorChain = [
-  { kind: 'aria', role: 'button', name: /^stop(?: generating| response| research(?:ing)?| streaming)?$/i },
+  { kind: 'aria', role: 'button', name: stopResponse },
 ];
 
 export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
@@ -76,7 +81,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     id: 'chatgpt', label: 'ChatGPT', version: 'chatgpt@0.2.5', origin: 'https://chatgpt.com', entryUrl: 'https://chatgpt.com/',
     entryPathPatterns: [/^\/$/],
     conversationPathPatterns: [/^\/c\/[^/]+$/, /^\/g\/[^/]+\/c\/[^/]+$/],
-    composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
+    submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
     draftInsertion: 'native-first',
     clarifyingPromptPattern: /^(?:(?:great|thanks|thank you|sure|certainly|absolutely|of course|i can help with that)[^.!?]{0,120}[.!?—,:-]\s*)?(?:before i begin\b|could you (?:please )?(?:clarify|specify)\b)/i,
     progressResponsePattern: new RegExp(`${commonProgressResponse.source}|^deep research has started working on (?:your|this) request\\b`, 'i'),
@@ -88,15 +93,18 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
         { kind: 'css', value: '[contenteditable="true"]:is(#prompt-textarea, [data-testid="prompt-textarea"])' },
         { kind: 'css', value: '[contenteditable="true"][role="textbox"]' },
       ],
+      composerFallback: [
+        { kind: 'css', value: 'textarea:is(#prompt-textarea, [name="prompt-textarea"], [data-testid="prompt-textarea"])' },
+        { kind: 'css', value: 'form textarea' },
+      ],
       submitButton: [{ kind: 'testid', value: 'send-button' }, { kind: 'aria', role: 'button', name: /send/i }],
       modeEntry: [
         { kind: 'aria', role: 'button', name: /^(?:add files and more|choose tools|tools|deep research)$/i },
       ],
       modeOption: [
         { kind: 'css', value: 'button[data-plugin-impression-id="connector_openai_deep_research"]' },
-        { kind: 'aria', role: 'menuitemcheckbox', name: /^deep research\b/i },
-        { kind: 'aria', role: 'menuitem', name: /^deep research\b/i },
-        { kind: 'aria', role: 'button', name: /^deep research\b/i },
+        ...menuOptions(/^deep research/i),
+        { kind: 'aria', role: 'button', name: /^deep research/i },
       ],
       modeConfirmed: [
         { kind: 'css', value: `[contenteditable="true"][role="textbox"] ${CHATGPT_RESEARCH_MENTION}` },
@@ -117,7 +125,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     id: 'claude', label: 'Claude', version: 'claude@0.1.5', origin: 'https://claude.ai', entryUrl: 'https://claude.ai/new',
     entryPathPatterns: [/^\/new$/],
     conversationPathPatterns: [/^\/chat\/[^/]+$/],
-    composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
+    submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
     progressResponsePattern: commonProgressResponse,
     quotaResponsePattern: commonQuotaResponse,
     selectors: {
@@ -129,11 +137,10 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
       ],
       modeOption: [
         { kind: 'testid', value: 'add-menu-research' },
-        { kind: 'aria', role: 'menuitemcheckbox', name: /^research$/i },
-        { kind: 'aria', role: 'menuitem', name: /^research$/i },
+        ...menuOptions(/^research/i),
       ],
       modeConfirmed: [{ kind: 'css', value: 'button[aria-pressed="true"][aria-label*="research" i]' }, { kind: 'css', value: '[data-state="on"][aria-label*="research" i]' }, { kind: 'css', value: '[data-testid*="research"][aria-pressed="true"]' }],
-      streamingIndicator: [{ kind: 'aria', role: 'button', name: /^stop(?: response| research| generating)?$/i }],
+      streamingIndicator: [{ kind: 'aria', role: 'button', name: stopResponse }],
       finalMessageRoot: [{ kind: 'css', value: '[data-is-streaming="false"]', pick: 'last' }, { kind: 'css', value: 'div[data-testid="assistant-message"]', pick: 'last' }],
       copyButton: [{ kind: 'css', value: '[data-testid="message-actions"] button[data-testid="action-bar-copy"]' }, ...commonCopyButton],
       citationAnchors: [{ kind: 'css', value: 'a[href^="http"]' }],
@@ -146,7 +153,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     entryPathPatterns: [/^\/(?:u\/\d+\/)?app$/],
     conversationPathPatterns: [/^\/(?:u\/\d+\/)?app\/(?!download$)[^/]+$/],
     authenticationOrigins: ['https://accounts.google.com'],
-    composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'superscript', urlResolution: 'follow_redirect',
+    submitStrategy: 'button', citationMarkerStyle: 'superscript', urlResolution: 'follow_redirect',
     confirmModeInMenu: true,
     progressResponsePattern: commonProgressResponse,
     quotaResponsePattern: commonQuotaResponse,
@@ -158,10 +165,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
       ],
       modeEntry: [{ kind: 'aria', role: 'button', name: /^(?:upload & tools|tools|deep research)$/i }],
       modeSubmenu: [{ kind: 'aria', role: 'menuitem', name: /^more tools$/i }],
-      modeOption: [
-        { kind: 'aria', role: 'menuitemcheckbox', name: /^deep research$/i },
-        { kind: 'aria', role: 'menuitem', name: /^deep research$/i },
-      ],
+      modeOption: menuOptions(/^deep research/i),
       modeConfirmed: [
         { kind: 'css', value: 'gem-button.selected-item-gem-button button[aria-label="Deselect Deep research" i]' },
         { kind: 'css', value: '.gem-attachment-content button[aria-label="close Deep research" i]' },
@@ -183,7 +187,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     id: 'grok', label: 'Grok', version: 'grok@0.2.6', origin: 'https://grok.com', entryUrl: 'https://grok.com/',
     entryPathPatterns: [/^\/$/],
     conversationPathPatterns: [/^\/c\/[^/]+$/],
-    composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
+    submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
     progressResponsePattern: commonProgressResponse,
     quotaResponsePattern: commonQuotaResponse,
     selectors: {
@@ -191,12 +195,10 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
         { kind: 'css', value: '[contenteditable="true"][role="textbox"][aria-label="Message Grok" i]' },
         { kind: 'css', value: '[contenteditable="true"][role="textbox"]' },
       ],
+      composerFallback: [{ kind: 'css', value: 'textarea[aria-label="Message Grok" i]' }, { kind: 'css', value: 'form textarea' }],
       submitButton: [{ kind: 'aria', role: 'button', name: /submit|send/i }],
       modeEntry: [{ kind: 'aria', role: 'button', name: /^(?:deep\s?search|deep research|select mode|switch mode|mode)$/i }],
-      modeOption: [
-        { kind: 'aria', role: 'menuitemcheckbox', name: /^(?:deep\s?search|deep research)\b/i },
-        { kind: 'aria', role: 'menuitem', name: /^(?:deep\s?search|deep research)\b/i },
-      ],
+      modeOption: menuOptions(/^(?:deep\s?search|deep research)/i),
       modeConfirmed: [
         { kind: 'css', value: 'button[aria-label="Model: DeepSearch" i]' },
         { kind: 'css', value: 'button[aria-pressed="true"]:is([aria-label="DeepSearch" i], [aria-label="Deep Search" i], [aria-label="Deep Research" i])' },
@@ -209,7 +211,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
       citationAnchors: [{ kind: 'css', value: 'a[href^="http"]' }],
       sourcesPanelToggle: [
         { kind: 'testid', value: 'conversation-response-sources', pick: 'last' },
-        { kind: 'aria', role: 'button', name: /^\d+\s+sources$/i, pick: 'last' },
+        { kind: 'aria', role: 'button', name: /^\d+\s+sources?$/i, pick: 'last' },
       ],
       loginWall: commonLogin,
       quotaNotice: [{ kind: 'text', value: commonQuotaResponse }],

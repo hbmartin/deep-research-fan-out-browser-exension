@@ -9,7 +9,9 @@ export interface CurrentResponseSnapshot {
   conversationKey?: string;
   domMarkdown: string;
   domCitations: DomCitation[];
-  reportFrameUrl?: string;
+  sourceWarnings?: string[];
+  /** The latest research card holds the current response. Without a token, its script did not answer. */
+  reportFrame?: { token?: string };
 }
 
 export type RuntimeErrorCode = 'provider_terminal' | 'invalid_transition' | 'run_not_found'
@@ -43,10 +45,10 @@ export type RuntimeRequest =
   | { type: 'content:hello'; provider: ProviderId; url: string }
   | { type: 'chatgpt:check-plan-start' }
   | { type: 'chatgpt:check-plan-report' }
-  | { type: 'chatgpt:completed-plan-report'; title: string; domMarkdown: string; domCitations: DomCitation[] }
+  | { type: 'chatgpt:completed-plan-report'; title: string; domMarkdown: string; domCitations: DomCitation[]; sourceWarnings?: string[] }
   | { type: 'content:launch-trace'; runId: RunId; provider: ProviderId; steps: LaunchStep[] }
   | { type: 'content:state'; runId: RunId; provider: ProviderId; status: ProviderRunStatus; detail?: string; submittedAt?: number; reason?: ContentStateReason; conversationKey?: string; grokExpert?: boolean }
-  | { type: 'content:capture'; runId: RunId; provider: ProviderId; conversationKey?: string; domMarkdown: string; domCitations: DomCitation[]; researchTrail?: CapturedResearchTrail; title?: string; copyControlObserved?: boolean; domOnly?: boolean }
+  | { type: 'content:capture'; runId: RunId; provider: ProviderId; conversationKey?: string; domMarkdown: string; domCitations: DomCitation[]; researchTrail?: CapturedResearchTrail; title?: string; copyControlObserved?: boolean; domOnly?: boolean; sourceWarnings?: string[] }
   | { type: 'capture:clipboard-read'; requestId: string }
   | { type: 'capture:clipboard-write'; requestId: string; text: string }
   | { type: 'download:blob-create'; requestId: string; text: string }
@@ -74,9 +76,10 @@ export type BackgroundEvent = { type: 'runs:changed'; runs: Run[] } | {
   captureAccepted?: boolean;
 } | { type: 'content:ping'; provider: ProviderId }
   | { type: 'content:check-launch'; provider: ProviderId; useExistingDraft?: boolean }
-  | { type: 'chatgpt:check-plan-owner'; runId: RunId; conversationKey: string; reportFrameUrl?: string }
+  | { type: 'chatgpt:check-plan-owner'; runId: RunId; conversationKey: string }
+  | { type: 'chatgpt:confirm-card'; token: string }
   | { type: 'capture:dom-current'; provider: ProviderId; runId?: RunId; conversationKey?: string }
-  | { type: 'chatgpt:read-plan-report'; frameUrl: string }
+  | { type: 'chatgpt:read-plan-report'; token: string }
   | { type: 'capture:copy-now'; jobId: string; conversationKey?: string; expiresAt: number }
   | { type: 'content:stop'; runId: RunId };
 

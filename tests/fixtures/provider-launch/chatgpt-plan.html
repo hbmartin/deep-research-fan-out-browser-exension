@@ -28,7 +28,9 @@
   const main = plan.querySelector('main');
   main.addEventListener('fixture:render-report', () => {
     main.replaceChildren(plan.importNode(document.getElementById('report').content, true));
-    main.querySelector('[aria-label="Sources and activity"]').addEventListener('click', () => {
+    const activity = main.querySelector('[aria-label="Sources and activity"]');
+    if (main.dataset.sources === 'missing') return activity.remove();
+    activity.addEventListener('click', () => {
       main.insertAdjacentHTML('beforeend', `<div role="tablist"><button role="tab" aria-selected="true" aria-controls="fixture-citations">Sources</button></div>
         <div role="tabpanel" id="fixture-citations">
           <section aria-label="Citations"><button aria-label="Open source 1"></button></section>

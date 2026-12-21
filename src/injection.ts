@@ -40,12 +40,17 @@ export function hasOtherDraft(element: HTMLElement, text: string, allowDuplicate
   return !(allowDuplicate && draft.startsWith(desired) && draft.slice(desired.length).trimStart() === desired);
 }
 
+export interface InjectionOptions {
+  strategy?: 'native-first';
+  /** Firefox keeps inserted line breaks in one paragraph, so each line needs its own command. */
+  splitLines?: boolean;
+}
+
 export async function injectQuery(
   element: HTMLElement,
-  kind: 'contenteditable' | 'textarea',
   text: string,
   record?: (method: InsertionMethod, outcome: DraftOutcome) => void,
-  strategy?: 'native-first',
+  { strategy, splitLines = false }: InjectionOptions = {},
 ): Promise<boolean> {
   if (!element.isConnected) {
     record?.('selection', 'unavailable');
@@ -56,13 +61,13 @@ export async function injectQuery(
     return true;
   }
   element.focus();
-  const original = currentText(element);
+  let original = currentText(element);
   const outcome = (): DraftOutcome => {
     if (!element.isConnected) return 'unavailable';
     if (draftMatches(element, text)) return 'matched';
     return currentText(element) === original ? 'unchanged' : 'changed';
   };
-  if (kind === 'textarea' && element instanceof HTMLTextAreaElement) {
+  if (element instanceof HTMLTextAreaElement) {
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
     setter?.call(element, text);
     element.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
@@ -77,7 +82,11 @@ export async function injectQuery(
     return false;
   }
   const insertNative = async () => {
-    document.execCommand?.('insertText', false, text);
+    const lines = splitLines ? text.split(/\r\n?|\n/) : [text];
+    lines.forEach((line, index) => {
+      if (index) document.execCommand?.('insertParagraph');
+      if (line || lines.length === 1) document.execCommand?.('insertText', false, line);
+    });
     await Promise.resolve();
     const inserted = outcome();
     record?.('native', inserted);
@@ -88,22 +97,23 @@ export async function injectQuery(
     if (inserted === 'matched') return true;
     // The site's paste handler can append even when the DOM range selects the draft.
     if (inserted !== 'unchanged' || normalized(original) || !selectComposer(element)) return false;
-  }
-  let pasteHandled = false;
-  let pasteDispatched = false;
-  try {
-    const data = new DataTransfer();
-    data.setData('text/plain', text);
-    pasteHandled = !element.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
-    pasteDispatched = true;
-  } catch {
-    // Some browsers do not allow constructing DataTransfer or ClipboardEvent.
+  } else if (normalized(original)) {
+    // An editor that tracks its own selection pastes at its caret, so empty it before pasting.
+    document.execCommand?.('delete');
+    await waitForDraft(element, () => !normalized(currentText(element)));
+    if (!element.isConnected || normalized(currentText(element)) || !selectComposer(element)) {
+      record?.('selection', element.isConnected ? 'changed' : 'unavailable');
+      return false;
+    }
+    original = currentText(element);
   }
 
+  const event = pasteEvent(text);
+  const pasteHandled = Boolean(event && !element.dispatchEvent(event));
   await Promise.resolve();
-  if (pasteHandled && outcome() === 'unchanged') await waitForPaste(element, outcome);
+  if (pasteHandled && outcome() === 'unchanged') await waitForDraft(element, () => outcome() !== 'unchanged');
   const pasted = outcome();
-  record?.('paste', !pasteDispatched ? 'unavailable' : pasteHandled && pasted === 'unchanged' ? 'handled' : pasted);
+  record?.('paste', !event ? 'unavailable' : pasteHandled && pasted === 'unchanged' ? 'handled' : pasted);
   if (pasted === 'matched') return true;
   // A handled paste may still be reconciling the editor. A second insertion can append to it.
   if (strategy === 'native-first' || pasteHandled || pasted !== 'unchanged') return false;
@@ -114,10 +124,33 @@ export async function injectQuery(
   return await insertNative() === 'matched';
 }
 
-function waitForPaste(element: HTMLElement, outcome: () => DraftOutcome): Promise<void> {
+/** An event without text would be handled as an empty paste, so return one only if it carries the draft. */
+function pasteEvent(text: string): ClipboardEvent | undefined {
+  const init = { bubbles: true, cancelable: true };
+  const attempts: Array<() => ClipboardEventInit> = [
+    () => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', text);
+      return { ...init, clipboardData };
+    },
+    // Firefox ignores clipboardData and builds its own from these.
+    () => ({ ...init, dataType: 'text/plain', data: text }) as ClipboardEventInit,
+  ];
+  for (const attempt of attempts) {
+    try {
+      const event = new ClipboardEvent('paste', attempt());
+      if (event.clipboardData?.getData('text/plain') === text) return event;
+    } catch {
+      // Some browsers do not allow constructing DataTransfer or ClipboardEvent.
+    }
+  }
+}
+
+function waitForDraft(element: HTMLElement, settled: () => boolean): Promise<void> {
+  if (settled()) return Promise.resolve();
   return new Promise((resolve) => {
     const observer = new MutationObserver(() => {
-      if (outcome() !== 'unchanged') finish();
+      if (settled()) finish();
     });
     const timeout = setTimeout(finish, 350);
     function finish(): void {
@@ -131,7 +164,7 @@ function waitForPaste(element: HTMLElement, outcome: () => DraftOutcome): Promis
 
 function selectComposer(element: HTMLElement): boolean {
   const selection = window.getSelection();
-  if (!selection || document.activeElement !== element) return false;
+  if (!selection || !element.contains(document.activeElement)) return false;
   const range = document.createRange();
   range.selectNodeContents(element);
   const mention = trailingResearchMention(element);

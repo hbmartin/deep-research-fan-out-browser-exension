@@ -16,7 +16,7 @@ const platform = vi.hoisted(() => ({
   downloadText: vi.fn<(...args: unknown[]) => ReturnType<BrowserPlatform['downloadText']>>(),
   notify: vi.fn(async () => undefined),
   setBadge: vi.fn(async () => undefined),
-  sendTabEvent: vi.fn<(_tabId: number, _event: unknown) => Promise<unknown>>(async () => undefined),
+  sendTabEvent: vi.fn<(_tabId: number, _event: unknown, _allFrames?: boolean) => Promise<unknown>>(async () => undefined),
 }));
 const tabsGet = vi.hoisted(() => vi.fn<(_tabId: number) => Promise<Browser.tabs.Tab>>());
 const reportStorage = vi.hoisted(() => ({
@@ -140,7 +140,8 @@ beforeEach(() => {
   platform.writeClipboard.mockReset().mockResolvedValue(undefined);
   platform.notify.mockReset().mockResolvedValue(undefined);
   platform.setBadge.mockClear();
-  platform.sendTabEvent.mockReset().mockResolvedValue(undefined);
+  platform.sendTabEvent.mockReset().mockImplementation(async (_tabId, event) => (
+    ['content:ping', 'content:start'].includes((event as { type: string }).type) ? { ok: true } : undefined));
   tabsGet.mockReset();
   reportStorage.config = undefined;
   reportStorage.permission = 'granted';
@@ -934,6 +935,7 @@ describe('coordinator run guards', () => {
     gemini.detachedSetupStatus = 'setting_mode';
     const stored = run({ gemini });
     await putRun(stored);
+    tabsGet.mockResolvedValue({ id: 82, url: 'https://gemini.google.com/app' } as Browser.tabs.Tab);
     await coordinatorTestHooks.handleRequest({ type: 'content:hello', provider: 'gemini', url: 'https://gemini.google.com/app' }, {
       tab: { id: 82, url: 'https://gemini.google.com/app' } as Browser.tabs.Tab,
       url: 'https://gemini.google.com/app',
@@ -2430,6 +2432,7 @@ describe('coordinator run guards', () => {
   });
 
   it('accepts copy-only capture after focusing an idle provider when DOM extraction is empty', async () => {
+    tabsGet.mockResolvedValue({ id: 2, windowId: 1 } as Browser.tabs.Tab);
     vi.useFakeTimers();
     const privateText = 'Previously copied private material that should be restored.';
     const report = 'A complete provider report copied after the extension focused its idle tab.';
@@ -2452,6 +2455,7 @@ describe('coordinator run guards', () => {
   });
 
   it('accepts confirmed short copy-only clipboard data and restores the original clipboard', async () => {
+    tabsGet.mockResolvedValue({ id: 2, windowId: 1 } as Browser.tabs.Tab);
     vi.useFakeTimers();
     const original = 'Original clipboard material that should not be mistaken for a report.';
     let clipboard = original;
@@ -2472,6 +2476,7 @@ describe('coordinator run guards', () => {
   });
 
   it('rejects unconfirmed short clipboard data without overwriting the changed clipboard', async () => {
+    tabsGet.mockResolvedValue({ id: 2, windowId: 1 } as Browser.tabs.Tab);
     vi.useFakeTimers();
     const original = 'Original clipboard material that should be restored after a rejected copy.';
     let clipboard = original;
@@ -2576,6 +2581,7 @@ describe('coordinator run guards', () => {
   });
 
   it('accepts a fresh copy-only report identical to the original clipboard', async () => {
+    tabsGet.mockResolvedValue({ id: 2, windowId: 1 } as Browser.tabs.Tab);
     vi.useFakeTimers();
     const original = 'The original clipboard value is long enough to resemble a provider report.';
     let clipboard = original;
@@ -2790,8 +2796,9 @@ describe('coordinator run guards', () => {
     await coordinatorTestHooks.registerCopyCurrentContextMenu();
     expect(browser.contextMenus.create).toHaveBeenCalledWith(expect.objectContaining({
       id: 'copy-current-research-response',
-      contexts: ['page'],
-      documentUrlPatterns: expect.arrayContaining(['https://gemini.google.com/*']),
+      contexts: ['page', 'frame'],
+      documentUrlPatterns: expect.arrayContaining(['https://gemini.google.com/*',
+        'https://connector-id-dfbccc248e43b6fe7d187129e21b5ec8.web-sandbox.oaiusercontent.com/*']),
     }));
 
     await coordinatorTestHooks.handleCopyCurrentContextMenu(
@@ -3608,6 +3615,7 @@ describe('coordinator run guards', () => {
   it('retries automation when an opening provider content script says hello', async () => {
     const stored = run({ chatgpt: provider('chatgpt', 923, 'opening') });
     await putRun(stored);
+    tabsGet.mockResolvedValue({ id: 923, url: 'https://chatgpt.com/' } as Browser.tabs.Tab);
     await coordinatorTestHooks.handleRequest(
       { type: 'content:hello', provider: 'chatgpt', url: 'https://chatgpt.com/' },
       { tab: { id: 923 } } as Browser.runtime.MessageSender,
@@ -3967,5 +3975,234 @@ describe('durable acceptance and state recovery regressions', () => {
     await start;
     expect(executeScript).toHaveBeenCalledTimes(1);
     expect(platform.sendTabEvent).toHaveBeenLastCalledWith(1,expect.objectContaining({type:'content:start'}));
+  });
+});
+
+describe('front tab turns', () => {
+  const userTab = 9999;
+  let activeTab: number;
+  let activations: number[];
+
+  beforeEach(() => {
+    activeTab = userTab;
+    activations = [];
+    Object.assign(browser.tabs, {
+      query: vi.fn(async () => [{ id: activeTab }]),
+      update: vi.fn(async (tabId: number) => { activeTab = tabId; activations.push(tabId); }),
+    });
+    tabsGet.mockImplementation(async (id) => ({
+      id, windowId: 1, status: 'complete', url: ADAPTERS[id % 2 ? 'claude' : 'chatgpt'].entryUrl,
+    }) as Browser.tabs.Tab);
+  });
+
+  const started = () => platform.sendTabEvent.mock.calls
+    .filter(([, event]) => (event as { type: string }).type === 'content:start').map(([tabId]) => tabId);
+  const hello = (tabId: number, id: ProviderId) => coordinatorTestHooks.handleRequest(
+    { type: 'content:hello', provider: id, url: ADAPTERS[id].entryUrl }, contentSender(tabId, ADAPTERS[id].entryUrl),
+  );
+
+  it('waits for the provider after a new tab finishes loading about:blank', async () => {
+    vi.useFakeTimers();
+    tabsGet.mockReset()
+      .mockResolvedValueOnce({ id: 700, status: 'complete', url: 'about:blank' } as Browser.tabs.Tab)
+      .mockResolvedValueOnce({ id: 700, status: 'loading', url: 'https://chatgpt.com/' } as Browser.tabs.Tab)
+      .mockResolvedValue({ id: 700, status: 'complete', url: 'https://chatgpt.com/' } as Browser.tabs.Tab);
+    const page = coordinatorTestHooks.waitForProviderPage(700, 'chatgpt');
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(page).resolves.toMatchObject({ url: 'https://chatgpt.com/', status: 'complete' });
+    expect(tabsGet).toHaveBeenCalledTimes(3);
+  });
+
+  it('brings the tab to the front when setup starts from a page load or a sweep, and retries a failed start', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 702, 'opening') });
+    await putRun(stored);
+    let activeDuringStart: number | undefined;
+    platform.sendTabEvent.mockImplementation(async (_tabId, event) => {
+      if ((event as { type: string }).type === 'content:start') {
+        activeDuringStart = activeTab;
+        if (started().length === 1) throw new Error('The message port closed before a response was received.');
+      }
+      return { ok: true };
+    });
+    await hello(702, 'chatgpt');
+    await vi.waitFor(() => expect(activations).toEqual([702, userTab]));
+    expect(activeDuringStart).toBe(702);
+
+    activeDuringStart = undefined;
+    await coordinatorTestHooks.reconcileRuns();
+    await vi.waitFor(() => expect(started()).toEqual([702, 702]));
+    await vi.waitFor(() => expect(activations).toEqual([702, userTab, 702, userTab]));
+    expect(activeDuringStart).toBe(702);
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+
+  it('moves on when a provider keeps the front tab for too long', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 704, 'opening'), claude: provider('claude', 705, 'opening') });
+    await putRun(stored);
+    platform.sendTabEvent.mockImplementation(async (tabId, event) => (
+      (event as { type: string }).type === 'content:start' && tabId === 704 ? new Promise(() => undefined) : { ok: true }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    void coordinatorTestHooks.launchInForeground(stored, 'chatgpt');
+    const second = coordinatorTestHooks.launchInForeground(stored, 'claude');
+    // A page load while its launch is waiting must not queue the provider twice.
+    void coordinatorTestHooks.launchInForeground(stored, 'claude');
+    await vi.waitFor(() => expect(started()).toEqual([704]));
+    await vi.advanceTimersByTimeAsync(44_000);
+    expect(started()).toEqual([704]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await second;
+    expect(started()).toEqual([704, 705]);
+    expect(activations).toEqual([704, userTab, 705, userTab]);
+    vi.useRealTimers();
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+
+  it('leaves a page that never arrives until it loads', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 710, 'opening') });
+    await putRun(stored);
+    tabsGet.mockResolvedValue({ id: 710, status: 'loading', url: '' } as Browser.tabs.Tab);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const launch = coordinatorTestHooks.launchInForeground(stored, 'chatgpt');
+    await vi.waitFor(() => expect(tabsGet).toHaveBeenCalled());
+    await vi.advanceTimersByTimeAsync(9_000);
+    vi.useRealTimers();
+    await launch;
+    expect(platform.sendTabEvent).not.toHaveBeenCalled();
+    expect(activations).toEqual([710, userTab]);
+
+    tabsGet.mockResolvedValue({ id: 710, status: 'complete', url: ADAPTERS.chatgpt.entryUrl } as Browser.tabs.Tab);
+    await hello(710, 'chatgpt');
+    await vi.waitFor(() => expect(started()).toEqual([710]));
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+
+  it('keeps Copy available while a focused copy waits for a launch', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 706, 'opening') });
+    await putRun(stored);
+    let finishLaunch!: (value: unknown) => void;
+    let clipboard = '';
+    platform.readClipboard.mockImplementation(async () => clipboard);
+    platform.writeClipboard.mockImplementation(async (text: string) => { clipboard = text; });
+    platform.sendTabEvent.mockImplementation(async (_tabId, event) => {
+      const { type } = event as { type: string };
+      if (type === 'content:start') return new Promise((resolve) => { finishLaunch = resolve; });
+      if (type !== 'capture:copy-now') return { ok: true };
+      expect(activeTab).toBe(707);
+      clipboard = 'A report that only the provider’s own Copy control can supply.';
+      return { ok: true, copyConfirmed: true };
+    });
+    const launch = coordinatorTestHooks.launchInForeground(stored, 'chatgpt');
+    await vi.waitFor(() => expect(started()).toEqual([706]));
+    const focusedCopy = coordinatorTestHooks.clipboardCapture(platform, {
+      id: 'review:claude', runId: 'review', provider: 'claude', tabId: 707, state: 'queued',
+      createdAt: 1, attempts: 0, domMarkdown: '', domCitations: [],
+    });
+    await vi.waitFor(() => expect(tabsGet).toHaveBeenCalledWith(707));
+    await coordinatorTestHooks.withClipboardLock(async () => undefined);
+    expect(activations).toEqual([706]);
+
+    finishLaunch({ ok: true });
+    await launch;
+    await expect(focusedCopy).resolves.toMatchObject({ text: expect.stringContaining('own Copy control') });
+    expect(activations).toEqual([706, userTab, 707, userTab]);
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+
+  it('injects the provider script when something other than it answers the ping', async () => {
+    const executeScript = vi.fn(async () => undefined);
+    Object.assign(browser, { scripting: { executeScript } });
+    platform.sendTabEvent.mockImplementation(async (_tabId, event) => (
+      (event as { type: string }).type === 'content:ping' ? undefined : { ok: true }));
+    const stored = run({ chatgpt: provider('chatgpt', 708, 'researching') });
+    await expect(coordinatorTestHooks.startContent(stored, 'chatgpt', true)).resolves.toBe(true);
+    expect(executeScript).toHaveBeenCalledWith({ target: { tabId: 708 }, files: ['/content-scripts/providers.js'] });
+  });
+});
+
+describe('ChatGPT research cards', () => {
+  const chat = 'https://chatgpt.com/c/research';
+  const cardUrl = 'https://connector-id-dfbccc248e43b6fe7d187129e21b5ec8.web-sandbox.oaiusercontent.com/?app=skybridge';
+  const cardSender = (tabId: number, frameId = 4, url = chat) => ({ ...contentSender(tabId, url), url: cardUrl, frameId });
+  const sendMessage = vi.fn(async (_tabId: number, event: { type: string }, { frameId }: { frameId: number }): Promise<unknown> => (
+    event.type === 'chatgpt:check-plan-owner' ? 'latest-card' : frameId === 4));
+  const report = { type: 'chatgpt:completed-plan-report' as const, title: 'Commuting evidence',
+    domMarkdown: 'Protected routes improved travel-time reliability in every city that the study compared.', domCitations: [] };
+  const ask = async (type: 'chatgpt:check-plan-start' | 'chatgpt:check-plan-report', sender: ReturnType<typeof cardSender>) => {
+    const response = await coordinatorTestHooks.handleRequest({ type }, sender);
+    return response.ok ? response.chatgptPlan ?? response.chatgptReport : response.error;
+  };
+
+  beforeEach(() => {
+    sendMessage.mockClear();
+    Object.assign(browser.tabs, { sendMessage });
+    tabsGet.mockImplementation(async (id) => ({ id, url: chat, title: 'Commuting' }) as Browser.tabs.Tab);
+  });
+
+  it('starts and saves only the latest card of the run', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 801, 'submitting') });
+    await putRun(stored);
+    await expect(ask('chatgpt:check-plan-start', cardSender(801, 9))).resolves.toBe('waiting');
+    await expect(ask('chatgpt:check-plan-start', cardSender(801))).resolves.toBe('start');
+    await expect(ask('chatgpt:check-plan-start', cardSender(801))).resolves.toBe('denied');
+    expect((await getRun(stored.id))?.providerRuns.chatgpt).toMatchObject({ status: 'researching' });
+
+    await expect(coordinatorTestHooks.handleRequest(report, cardSender(801, 9))).resolves.toMatchObject({ chatgptReport: 'waiting' });
+    await expect(ask('chatgpt:check-plan-report', cardSender(801))).resolves.toBe('ready');
+    await expect(coordinatorTestHooks.handleRequest({ ...report, sourceWarnings: ['One source is missing.'] }, cardSender(801)))
+      .resolves.toMatchObject({ chatgptReport: 'accepted' });
+    await coordinatorTestHooks.waitForCaptureQueueIdle();
+    const saved = (await getRun(stored.id))!.providerRuns.chatgpt!;
+    expect(saved).toMatchObject({ status: 'complete', degraded: true });
+    expect(await getCapture(saved.captureId)).toMatchObject({ captureMethod: 'dom_only', verifiedDom: true, sourceWarnings: ['One source is missing.'] });
+  });
+
+  it('does not call a complete report from the card degraded', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 802, 'researching') });
+    await putRun(stored);
+    await coordinatorTestHooks.handleRequest(report, cardSender(802));
+    await coordinatorTestHooks.waitForCaptureQueueIdle();
+    expect((await getRun(stored.id))?.providerRuns.chatgpt).toMatchObject({ status: 'complete', degraded: false });
+  });
+
+  it.each([
+    ['setup is still running', { status: 'setting_mode' }],
+    ['the query was not sent yet', { status: 'manual_required' }],
+    ['the tab is away from its conversation', { status: 'manual_required', submittedAt: 1, detachedAt: 2 }],
+  ] as const)('keeps a card waiting while %s', async (_name, state) => {
+    await putRun(run({ chatgpt: { ...provider('chatgpt', 803, state.status), ...state } }));
+    await expect(ask('chatgpt:check-plan-start', cardSender(803))).resolves.toBe('waiting');
+    await expect(ask('chatgpt:check-plan-report', cardSender(803))).resolves.toBe('waiting');
+  });
+
+  it('separates a page that is not ready from a run that ended', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 804, 'researching') });
+    await putRun(stored);
+    await expect(ask('chatgpt:check-plan-report', cardSender(804, 4, 'https://chatgpt.com/'))).resolves.toBe('waiting');
+    await expect(ask('chatgpt:check-plan-report', cardSender(9804))).resolves.toBe('denied');
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+    await expect(ask('chatgpt:check-plan-report', cardSender(804))).resolves.toBe('denied');
+    await expect(ask('chatgpt:check-plan-start', cardSender(804))).resolves.toBe('denied');
+  });
+
+  it('exports the card that the page names, after adding a missing card script', async () => {
+    const executeScript = vi.fn(async () => undefined);
+    Object.assign(browser, { scripting: { executeScript } });
+    let read: unknown = { ...report, sourceWarnings: ['One source is missing.'] };
+    platform.sendTabEvent.mockImplementation(async (_tabId, event) => {
+      const { type } = event as { type: string };
+      if (type === 'content:ping') return { ok: true };
+      if (type === 'chatgpt:read-plan-report') return read;
+      return { provider: 'chatgpt', pageUrl: chat, conversationKey: chat, domMarkdown: '', domCitations: [],
+        reportFrame: { token: executeScript.mock.calls.length ? 'latest-card' : undefined } };
+    });
+    await coordinatorTestHooks.copyCurrentResponse(805, 'chatgpt');
+    expect(executeScript).toHaveBeenCalledWith({ target: { tabId: 805, allFrames: true }, files: ['/content-scripts/chatgpt-plan.js'] });
+    expect(platform.sendTabEvent).toHaveBeenCalledWith(805, { type: 'chatgpt:read-plan-report', token: 'latest-card' }, true);
+    expect(platform.writeClipboard).toHaveBeenLastCalledWith(expect.stringMatching(/Protected routes[^]*One source is missing\./));
+
+    read = null;
+    await expect(coordinatorTestHooks.copyCurrentResponse(805, 'chatgpt')).rejects.toThrow('has not finished');
+    read = undefined;
+    await expect(coordinatorTestHooks.copyCurrentResponse(805, 'chatgpt')).rejects.toThrow('did not respond');
   });
 });

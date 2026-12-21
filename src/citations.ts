@@ -17,6 +17,22 @@ export function normalizeUrl(value: string): string {
   }
 }
 
+const DESTINATION_CHARACTER = String.raw`(?:\\.|[^\s()\\])`;
+const NESTED_PARENTHESES = String.raw`\((?:${DESTINATION_CHARACTER}|\(${DESTINATION_CHARACTER}*\))*\)`;
+const LINK_TITLE = String.raw`(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))?`;
+/** Groups: bracketed label, label, destination. Destinations can hold escaped or balanced parentheses. */
+const MARKDOWN_LINK = new RegExp(
+  String.raw`!?(\[((?:\\.|[^\]\\])+)\])\((<[^<>\n]*>|(?:${DESTINATION_CHARACTER}|${NESTED_PARENTHESES})+|[^)]*?)${LINK_TITLE}\s*\)`, 'g',
+);
+
+function linkUrl(destination: string): string {
+  return destination.replace(/^<(.*)>$/s, '$1').replace(/\\([!-/:-@[-`{-~])/g, '$1');
+}
+
+function citationLink(index: number, url: string): string {
+  return `[${index}](${url.replace(/[()|]/g, '\\$&')})`;
+}
+
 interface PlainProjection {
   text: string;
   rawOffsets: number[];
@@ -24,9 +40,8 @@ interface PlainProjection {
 
 function plainProjection(value: string): PlainProjection {
   const linked: Array<{ character: string; rawOffset: number }> = [];
-  const linkPattern = /!?(\[([^\]]+)\])\([^)]*\)/g;
   let consumed = 0;
-  for (const match of value.matchAll(linkPattern)) {
+  for (const match of value.matchAll(MARKDOWN_LINK)) {
     const start = match.index;
     for (let index = consumed; index < start; index += 1) linked.push({ character: value[index]!, rawOffset: index });
     const label = match[2]!;
@@ -89,8 +104,7 @@ function sentenceInsertionOffset(markdown: string, approximate: number): number 
 }
 
 function outsideMarkdownLink(markdown: string, offset: number): number {
-  const linkPattern = /!?\[[^\]]+\]\([^)]*\)/g;
-  for (const match of markdown.matchAll(linkPattern)) {
+  for (const match of markdown.matchAll(MARKDOWN_LINK)) {
     const start = match.index;
     const end = start + match[0].length;
     if (offset > start && offset < end) return end;
@@ -114,19 +128,25 @@ export function reconcileCitations(
   const ordered: Citation[] = [];
   for (const item of [...inventory].sort((a, b) => a.domOrder - b.domOrder)) {
     const url = normalizeUrl(item.url);
-    if (canonical.has(url)) continue;
-    const citation: Citation = { index: ordered.length + 1, url, originalUrl: item.originalUrl, title: item.title, placement: 'unplaced' };
+    const existing = canonical.get(url);
+    if (existing) {
+      if (!item.sourceList) existing.placement = 'unplaced';
+      continue;
+    }
+    // A source panel lists what was read. Only citations from the report body have a position to recover.
+    const citation: Citation = { index: ordered.length + 1, url, originalUrl: item.originalUrl, title: item.title,
+      placement: item.sourceList ? 'listed' : 'unplaced' };
     canonical.set(url, citation);
     ordered.push(citation);
   }
 
   let output = markdown;
   if (style === 'markdown_link') {
-    output = output.replace(/\[([^\]]+)]\((https?:\/\/[^)]+)\)/g, (whole, label: string, rawUrl: string) => {
-      const citation = canonical.get(normalizeUrl(rawUrl));
-      if (!citation) return whole;
+    output = output.replace(MARKDOWN_LINK, (whole: string, _bracketed: string, _label: string, destination: string) => {
+      const citation = canonical.get(normalizeUrl(linkUrl(destination)));
+      if (!citation || !/^https?:/i.test(citation.url)) return whole;
       citation.placement = 'inline';
-      return `[${citation.index}](${citation.url})`;
+      return `${whole.startsWith('!') ? '!' : ''}${citationLink(citation.index, citation.url)}`;
     });
   }
 
@@ -137,7 +157,7 @@ export function reconcileCitations(
       output = output.replace(/\[(\d+)](?!\()/g, () => {
         const citation = ordered[occurrence++]!;
         citation.placement = 'inline';
-        return `[${citation.index}](${citation.url})`;
+        return citationLink(citation.index, citation.url);
       });
     }
   }
@@ -147,7 +167,7 @@ export function reconcileCitations(
       if (!item.markerText || !output.includes(item.markerText)) continue;
       const citation = ordered.find((entry) => entry.url === normalizeUrl(item.url));
       if (!citation) continue;
-      output = output.replace(item.markerText, `[${citation.index}](${citation.url})`);
+      output = output.replace(item.markerText, () => citationLink(citation.index, citation.url));
       citation.placement = 'inline';
       citation.confidence = 1;
     }
@@ -186,7 +206,7 @@ export function reconcileCitations(
     const mappedOffset = projectedEnd >= 0 ? projection.rawOffsets[projectedEnd]! + 1 : placementBase.length;
     const approximate = rawIndex >= 0 ? rawIndex + rawNeedle.length : mappedOffset;
     const insertion = outsideMarkdownLink(placementBase, sentenceInsertionOffset(placementBase, approximate));
-    const marker = `[${citation.index}](${citation.url})`;
+    const marker = citationLink(citation.index, citation.url);
     pendingInsertions.push({ insertion, marker, order });
     citation.placement = 'inline';
     citation.confidence = confidence;
@@ -199,16 +219,17 @@ export function reconcileCitations(
 
   const placed = ordered.filter((citation) => citation.placement === 'inline');
   const unplaced = ordered.filter((citation) => citation.placement === 'unplaced');
-  const renumbered = [...placed, ...unplaced].map((citation, index) => ({ ...citation, index: index + 1 }));
+  const listed = ordered.filter((citation) => citation.placement === 'listed');
+  const renumbered = [...placed, ...unplaced, ...listed].map((citation, index) => ({ ...citation, index: index + 1 }));
   for (const citation of ordered) {
     const next = renumbered.find((item) => item.url === citation.url);
     if (next && next.index !== citation.index) {
-      output = output.replaceAll(`[${citation.index}](${citation.url})`, `@@DRFO_CITATION_${citation.index}@@`);
+      output = output.replaceAll(citationLink(citation.index, citation.url), `@@DRFO_CITATION_${citation.index}@@`);
     }
   }
   for (const citation of ordered) {
     const next = renumbered.find((item) => item.url === citation.url);
-    if (next) output = output.replaceAll(`@@DRFO_CITATION_${citation.index}@@`, `[${next.index}](${next.url})`);
+    if (next) output = output.replaceAll(`@@DRFO_CITATION_${citation.index}@@`, () => citationLink(next.index, next.url));
   }
   return { markdown: output.trim(), citations: renumbered, unplacedCitationCount: unplaced.length };
 }
