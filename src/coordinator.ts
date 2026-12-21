@@ -3,9 +3,10 @@ import { buildArtifact, buildCurrentResponseCopy } from './artifacts';
 import { reconcileCitations, tokenContainment, tokenSimilarity } from './citations';
 import { db, queueFailure, acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, CaptureJobReviewRequiredError, captureId, captureJobIsEligible, clearCaptureRecovery, commitCaptureJob, deleteJob, discardBlockedCaptureJob, getCapture, getJob, getRedirect, getRun, inspectCaptureJob, inspectCaptureRecovery, isUsableCaptureJobReport, listPausedCaptureJobIds, listRuns, MAX_CAPTURE_ATTEMPTS, nextCaptureJob, normalizeCaptureRecovery, orphanCaptureJob, ORPHAN_JOB_RETENTION_MS, pruneExpiredRedirects, putJob, putRedirect, putRun, scheduleCaptureRecovery, type CaptureJobCursor, type CaptureRecoveryInspection, type CaptureRecoveryNormalization } from './db';
 import { NAVIGATION_DEFERRAL_MS } from './durations';
+import { LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep } from './launch-trace';
 import type { ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot, RuntimeErrorCode, RuntimeRequest, RuntimeResponse } from './messages';
 import { createPlatform, handleOffscreenResponse, sendTabEvent, type BrowserPlatform } from './platform';
-import { errorKind, readDiagnostics, trace } from './diagnostics';
+import { errorKind, readDiagnostics, trace, traceLaunch } from './diagnostics';
 import { createSaveQueue } from './save-queue';
 import { loadSettings } from './settings';
 import { normalizeResearchTrail } from './sources';
@@ -322,7 +323,53 @@ async function startContent(run: Run, provider: ProviderId, resumeOnly = false):
     await sendTabEvent(providerRun.tabId, event);
   } catch {
     // The alarm sweep retries both storage reads and content-script startup.
+    if (!resumeOnly && isSetupProviderStatus(providerRun.status)) {
+      await traceLaunch(run.id, provider, false, [{ stage: 'attachment', outcome: 'failed' }]);
+    }
   }
+}
+
+async function runLaunchCheck(provider: ProviderId): Promise<LaunchCheckResult & { checkId: string; tabId?: number }> {
+  if (!PROVIDERS.includes(provider)) throw new Error('Choose a supported provider.');
+  const checkId = crypto.randomUUID();
+  let tabId: number | undefined;
+  const steps: LaunchStep[] = [];
+  let result: LaunchCheckResult;
+  try {
+    const tab = await browser.tabs.create({ url: ADAPTERS[provider].entryUrl, active: false });
+    tabId = tab.id;
+    if (tabId === undefined) throw new Error('Provider tab could not be opened.');
+    const deadline = Date.now() + 8_000;
+    let current = await browser.tabs.get(tabId);
+    while (current.status !== 'complete' && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      current = await browser.tabs.get(tabId);
+    }
+    if (isProviderAuthenticationUrl(current.url, provider)) {
+      steps.push({ stage: 'attachment', outcome: 'login_required' });
+      result = { ready: false, detail: `Sign in to ${ADAPTERS[provider].label} and run a new check.` };
+    } else if (classifyProviderPage(current.url ?? '', provider).kind !== 'entry') {
+      steps.push({ stage: 'attachment', outcome: 'unavailable' });
+      result = { ready: false, detail: 'The test tab did not reach a new provider chat.' };
+    } else {
+      await ensureContentReceiver(tabId, provider);
+      steps.push({ stage: 'attachment', outcome: 'found' });
+      const response = await withTimeout(
+        sendTabEvent(tabId, { type: 'content:check-launch', provider }), LAUNCH_CHECK_TIMEOUT_MS + 2_000,
+        'The provider test tab did not finish setup.',
+      ) as (LaunchCheckResult & { steps: unknown }) | undefined;
+      if (!response || typeof response.ready !== 'boolean' || typeof response.detail !== 'string' || !Array.isArray(response.steps)) {
+        throw new Error('The provider did not return a launch result.');
+      }
+      steps.push(...response.steps.slice(0, 23));
+      result = { ready: response.ready, detail: response.detail };
+    }
+  } catch {
+    steps.push({ stage: steps.length ? 'result' : 'attachment', outcome: 'failed' });
+    result = { ready: false, detail: 'The extension could not complete the check in the test tab.' };
+  }
+  await traceLaunch(checkId, provider, true, steps);
+  return { ...result, checkId: checkId.slice(0, 8), tabId };
 }
 
 function shouldResumeContentOnly(status: ProviderRunStatus): boolean {
@@ -1777,6 +1824,9 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
         await saves.change(message.runId, message.provider, message.action, message.attemptId);
         return { ok: true };
       case 'diagnostics:read': return { ok: true, diagnostics: await readDiagnostics() };
+      case 'diagnostics:check-launch':
+        if (sender.url !== browser.runtime.getURL('/sidepanel.html')) return { ok: false, error: 'Open Local diagnostics to test a provider.' };
+        return { ok: true, launchCheck: await runLaunchCheck(message.provider) };
       case 'diagnostics:clear':
         await (await db()).clear('diagnostics');
         return { ok: true };
@@ -1832,6 +1882,16 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
           message.submittedAt, message.reason, message.conversationKey, sender,
         );
         return { ok: true, providerState: providerSnapshot(run.providerRuns[message.provider]!) };
+      }
+      case 'content:launch-trace': {
+        const run = await getRun(message.runId);
+        const tabId = sender.tab?.id;
+        if (tabId === undefined || run?.providerRuns[message.provider]?.tabId !== tabId
+          || sender.frameId !== 0 || !isProviderUrl(sender.url ?? sender.tab?.url, message.provider)) {
+          return { ok: false, error: 'The launch trace did not come from the run’s provider tab.' };
+        }
+        await traceLaunch(message.runId, message.provider, false, message.steps);
+        return { ok: true };
       }
       case 'content:capture': {
         const run = await queueCapture(message, sender);

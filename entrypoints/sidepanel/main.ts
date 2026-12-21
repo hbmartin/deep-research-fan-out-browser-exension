@@ -236,16 +236,21 @@ function diagnosticsPanel(): HTMLElement {
     const result = await sendRequest({ type: 'diagnostics:read' });
     if (versionRequested !== generation) return;
     if (!result.ok || !result.diagnostics) throw new Error('Could not read diagnostics.');
-    const { events, pending, saves, version, databaseVersion } = result.diagnostics;
+    const { events, pending, saves, version, databaseVersion, browserEngine } = result.diagnostics;
     snapshot = JSON.stringify(result.diagnostics, null, 2);
     const lines = [...events].reverse().map((event) => {
       const stamp = new Date(event.at).toISOString().slice(5, 19).replace('T', ' ');
+      if (event.launch) {
+        const { checkId, adapterVersion, stage, outcome, insertion, selector, elapsedMs } = event.launch;
+        const context = [stamp, checkId ? `Check ${checkId}` : event.runId, adapterVersion].filter(Boolean).join('  ');
+        return context + '\n' + [stage, outcome, insertion, selector, elapsedMs === undefined ? undefined : `${elapsedMs} ms`].filter(Boolean).join('  ');
+      }
       const details = [event.event, event.error, event.attemptId, event.destination, event.reason, event.method,
         event.attempt && `try ${event.attempt}`, event.elapsedMs !== undefined && `${event.elapsedMs} ms`];
       return [stamp, event.runId, event.provider].filter(Boolean).join('  ') + '\n' + details.filter(Boolean).join('  ');
     });
     output.textContent = [
-      `Extension ${version} · Database ${databaseVersion}`,
+      [`Extension ${version} · Database ${databaseVersion}`, browserEngine].filter(Boolean).join(' · '),
       `Captures  ${pending.queued} queued · ${pending.leased} leased · ${pending.paused} paused · ${pending.orphaned} orphaned`,
       `Files  ${pending.saves} pending`,
       ...saves.map((job) => `${job.runId}  ${job.provider}  ${job.attemptId}  ${job.state}  ${Math.round(job.ageMs / 1000)}s`),
@@ -255,7 +260,7 @@ function diagnosticsPanel(): HTMLElement {
   actions.append(
     button('Refresh', refresh, 'secondary'),
     button('Copy diagnostics', async () => {
-      if (!snapshot) await refresh();
+      await refresh();
       if (!snapshot) return;
       try {
         await navigator.clipboard.writeText(snapshot);
@@ -273,9 +278,46 @@ function diagnosticsPanel(): HTMLElement {
       feedback.textContent = 'Log cleared.';
     }, 'ghost'),
   );
+  const check = element('div', 'launch-check');
+  const label = element('label', '', 'Provider to test');
+  label.htmlFor = 'launch-check-provider';
+  const select = element('select');
+  select.id = label.htmlFor;
+  for (const provider of PROVIDERS) {
+    const option = element('option', '', ADAPTERS[provider].label);
+    option.value = provider;
+    select.append(option);
+  }
+  const checkStatus = element('p', 'detail');
+  checkStatus.setAttribute('role', 'status');
+  const checkActions = element('div', 'actions');
+  const test = button('Test provider setup', async () => {
+    const provider = select.value as ProviderId;
+    checkActions.replaceChildren();
+    checkStatus.textContent = `Testing ${ADAPTERS[provider].label} in a new tab…`;
+    select.disabled = true;
+    try {
+      const result = await sendRequest({ type: 'diagnostics:check-launch', provider });
+      if (!result.ok) throw new Error(result.error);
+      if (!result.launchCheck) throw new Error('The provider did not return a launch check.');
+      const { checkId, tabId, detail } = result.launchCheck;
+      checkStatus.textContent = `${ADAPTERS[provider].label} · Check ${checkId} · ${detail}`;
+      if (tabId !== undefined) checkActions.append(button('Open test tab', async () => {
+        await browser.tabs.update(tabId, { active: true });
+      }, 'secondary'));
+      await refresh().catch(() => setNotice('Could not refresh diagnostics.'));
+    } catch (error) {
+      checkStatus.textContent = error instanceof Error ? error.message : 'Could not check provider setup.';
+    } finally {
+      select.disabled = false;
+    }
+  }, 'secondary');
+  const controls = element('div', 'actions');
+  controls.append(select, test);
+  check.append(label, controls, element('p', 'hint', 'Tests an unsent sample in a new provider tab.'), checkStatus, checkActions);
   panel.append(element('summary', '', 'Local diagnostics'),
     element('p', 'hint', 'The last 200 events stay in this browser. Match a run ID above to the events below. Queries, report text, paths and clipboard contents are excluded.'),
-    actions, feedback, output);
+    check, actions, feedback, output);
   panel.addEventListener('toggle', () => {
     if (panel.open) void refresh().catch(() => setNotice('Could not read diagnostics.'));
   });

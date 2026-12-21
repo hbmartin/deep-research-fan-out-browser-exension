@@ -70,7 +70,16 @@ export function findElement(
   excludedRoots: readonly HTMLElement[] = [],
   visibilityOptions: VisibilityOptions = {},
 ): HTMLElement | null {
-  for (const selector of chain) {
+  return findElementMatch(chain, root, excludedRoots, visibilityOptions)?.element ?? null;
+}
+
+export function findElementMatch(
+  chain: SelectorChain,
+  root: ParentNode = document,
+  excludedRoots: readonly HTMLElement[] = [],
+  visibilityOptions: VisibilityOptions = {},
+): { element: HTMLElement; selectorIndex: number } | null {
+  for (const [selectorIndex, selector] of chain.entries()) {
     let results: HTMLElement[];
     try {
       results = allForSelector(selector, root)
@@ -78,7 +87,7 @@ export function findElement(
     } catch {
       continue;
     }
-    if (results.length) return selector.pick === 'last' ? results.at(-1)! : results[0]!;
+    if (results.length) return { element: selector.pick === 'last' ? results.at(-1)! : results[0]!, selectorIndex };
   }
   return null;
 }

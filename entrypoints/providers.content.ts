@@ -4,9 +4,10 @@ import { tokenContainment } from '@/src/citations';
 import { createFinalResponseBaseline, createResponseSnapshot, domCitationCount, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, normalizeActivityText, responseFingerprint, shouldOpenSourceToggle, sourceToggleState, type FinalResponseBaseline, type ResponseSnapshot, type StableResponseCandidate } from '@/src/dom-capture';
 import { ContentMessageError, sendContentMessage } from '@/src/content-messaging';
 import { PROGRESS_TRAILING_DURATION } from '@/src/durations';
-import { injectQuery, submitWithEnter } from '@/src/injection';
+import { hasOtherDraft, injectQuery, submitWithEnter } from '@/src/injection';
+import { collectLaunchSteps, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep, type RecordLaunchStep } from '@/src/launch-trace';
 import type { BackgroundEvent, ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot } from '@/src/messages';
-import { findAll, findElement, isVisible } from '@/src/selectors';
+import { findAll, findElement, findElementMatch } from '@/src/selectors';
 import { captureGrokResearchTrail } from '@/src/sources';
 import { isSetupProviderStatus } from '@/src/state';
 import { isTerminalProviderStatus, type ProviderRunStatus, type RunId } from '@/src/types';
@@ -154,8 +155,7 @@ function reportTimeout(signature: ActivitySignature = {}): void {
   reportEventually('manual_required', `${active.adapter.label} has not completed after 45 minutes. Check the provider tab.`, undefined, 'research_timeout');
 }
 
-function waitFor(predicate: () => HTMLElement | null, timeoutMs: number): Promise<HTMLElement | null> {
-  const signal = active?.abort.signal;
+function waitFor<T>(predicate: () => T | null, timeoutMs: number, signal = active?.abort.signal): Promise<T | null> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve(null);
     const immediate = predicate();
@@ -170,7 +170,7 @@ function waitFor(predicate: () => HTMLElement | null, timeoutMs: number): Promis
       const result = predicate();
       if (result || Date.now() - started >= timeoutMs) finish(result);
     }, 250);
-    function finish(result: HTMLElement | null) {
+    function finish(result: T | null) {
       localObserver.disconnect();
       clearInterval(poll);
       signal?.removeEventListener('abort', onAbort);
@@ -182,63 +182,177 @@ function waitFor(predicate: () => HTMLElement | null, timeoutMs: number): Promis
   });
 }
 
-async function prefillOnly(detail: string): Promise<void> {
-  if (!active) return;
-  const run = active;
-  run.manualSetupRequired = true;
-  const composer = findElement(run.adapter.selectors.composer);
-  if (composer && !run.submissionAttempted) await injectQuery(composer, run.adapter.composerKind, run.submittedQuery);
-  assertCurrent(run);
-  beginMonitoring();
-  reportEventually('manual_required', detail);
+async function activateResearchMode(
+  adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep,
+): Promise<string | undefined> {
+  const { selectors, unavailableResearchMessage } = adapter;
+  const confirmed = () => findElementMatch(selectors.modeConfirmed);
+  const initialConfirmation = confirmed();
+  if (initialConfirmation) {
+    record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: initialConfirmation.selectorIndex });
+    return;
+  }
+  const entry = findElementMatch(selectors.modeEntry);
+  record({ stage: 'modeEntry', outcome: entry ? 'found' : 'missing', selectorIndex: entry?.selectorIndex });
+  const option = () => {
+    const match = findElementMatch(selectors.modeOption);
+    return match?.element === entry?.element ? null : match;
+  };
+  const submenu = () => selectors.modeSubmenu ? findElementMatch(selectors.modeSubmenu) : null;
+  if (entry && entry.element.getAttribute('aria-expanded') !== 'true' && !option() && !submenu()) {
+    signal.throwIfAborted();
+    entry.element.click();
+    record({ stage: 'modeEntry', outcome: 'opened', selectorIndex: entry.selectorIndex });
+  }
+  if (!entry && !option() && !submenu()) {
+    return unavailableResearchMessage ?? 'Could not find the deep research mode control.';
+  }
+  let choice = await waitFor(() => confirmed() ?? option() ?? submenu(), 3000, signal);
+  signal.throwIfAborted();
+  if (choice && choice.element === submenu()?.element) {
+    choice.element.focus();
+    choice.element.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, bubbles: true, cancelable: true,
+    }));
+    record({ stage: 'modeSubmenu', outcome: 'opened', selectorIndex: choice.selectorIndex });
+    choice = await waitFor(() => confirmed() ?? option(), 3000, signal);
+    signal.throwIfAborted();
+  }
+  const directConfirmation = confirmed();
+  if (directConfirmation) {
+    record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: directConfirmation.selectorIndex });
+    return;
+  }
+  if (!choice) {
+    record({ stage: 'modeOption', outcome: 'missing' });
+    return unavailableResearchMessage ?? 'Could not find the deep research mode option.';
+  }
+  if (choice.element.getAttribute('aria-checked') !== 'true') choice.element.click();
+  record({ stage: 'modeOption', outcome: 'selected', selectorIndex: choice.selectorIndex });
+  const selected = await waitFor(confirmed, 3000, signal);
+  signal.throwIfAborted();
+  record({ stage: 'modeConfirmed', outcome: selected ? 'confirmed' : 'missing', selectorIndex: selected?.selectorIndex });
+  if (!selected) return 'Could not confirm deep research mode. Set it manually and send.';
 }
 
-async function automate(): Promise<void> {
-  if (!active) return;
-  const run = active;
+type LaunchPreparation =
+  | { ready: true; composer: HTMLElement; submit?: HTMLElement }
+  | { ready: false; status: 'manual_required' | 'unauthenticated' | 'quota_exhausted'; detail: string };
+type LaunchMode =
+  | { dryRun: true }
+  | { dryRun: false; reportPhase: (status: 'setting_mode' | 'submitting') => Promise<void> };
+
+async function prepareLaunch(
+  adapter: ProviderAdapter, query: string, signal: AbortSignal, record: RecordLaunchStep,
+  mode: LaunchMode,
+): Promise<LaunchPreparation> {
+  const { selectors } = adapter;
+  let composer: ReturnType<typeof findElementMatch> = null;
+  for (let attempt = 0; attempt < 2 && !composer; attempt += 1) {
+    if (findElement(selectors.loginWall)) {
+      record({ stage: 'composer', outcome: 'login_required' });
+      return { ready: false, status: 'unauthenticated', detail: `Not signed in to ${adapter.label}.` };
+    }
+    if (findTrustedPageQuotaNotice(adapter, candidateResponseRoots(adapter))) {
+      record({ stage: 'composer', outcome: 'quota_exhausted' });
+      return { ready: false, status: 'quota_exhausted', detail: `${adapter.label} deep research limit reached.` };
+    }
+    composer = await waitFor(() => findElementMatch(selectors.composer), 15_000, signal);
+    signal.throwIfAborted();
+    if (!composer && attempt === 0) await delay(2000);
+    signal.throwIfAborted();
+  }
+  record({ stage: 'composer', outcome: composer ? 'found' : 'missing', selectorIndex: composer?.selectorIndex });
+  if (!composer) return { ready: false, status: 'manual_required', detail: 'Page did not become ready after two attempts.' };
+  const checkComposer = (element: HTMLElement): LaunchPreparation | undefined => {
+    if (!mode.dryRun) return;
+    if (classifyProviderPage(location.href, adapter.id).kind !== 'entry') {
+      record({ stage: 'draft', outcome: 'unavailable' });
+      return { ready: false, status: 'manual_required', detail: 'The test tab moved away from the new chat.' };
+    }
+    if (hasOtherDraft(element, query)) {
+      record({ stage: 'draft', outcome: 'draft_present' });
+      return { ready: false, status: 'manual_required', detail: 'The test tab already contains a draft. Open the test tab to review it.' };
+    }
+  };
+  const initialBlock = checkComposer(composer.element);
+  if (initialBlock) return initialBlock;
+
+  if (!mode.dryRun) await mode.reportPhase('setting_mode');
+  signal.throwIfAborted();
+  const modeError = await activateResearchMode(adapter, signal, record);
+  if (!modeError && !mode.dryRun) await mode.reportPhase('submitting');
+  signal.throwIfAborted();
+  composer = findElementMatch(selectors.composer);
+  const draftBlock = composer && checkComposer(composer.element);
+  if (draftBlock) return draftBlock;
+  if (!composer) record({ stage: 'draft', outcome: 'unavailable' });
+  const filled = composer && await injectQuery(composer.element, adapter.composerKind, query,
+    (insertion, outcome) => record({ stage: 'draft', outcome, insertion }));
+  signal.throwIfAborted();
+  if (modeError) {
+    const detail = filled || mode.dryRun ? modeError : `${modeError} Check the draft and paste the query if needed.`;
+    return { ready: false, status: 'manual_required', detail };
+  }
+  if (!composer || !filled) {
+    return { ready: false, status: 'manual_required', detail: mode.dryRun
+      ? 'Could not verify the draft.' : 'Could not verify the draft. Check it or replace it with the query before sending.' };
+  }
+  if (!findElement(selectors.modeConfirmed)) {
+    record({ stage: 'modeConfirmed', outcome: 'cleared' });
+    return { ready: false, status: 'manual_required', detail: 'Deep research mode was cleared during setup. Select it before sending.' };
+  }
+  if (adapter.submitStrategy === 'enter') return { ready: true, composer: composer.element };
+  const submit = findElementMatch(selectors.submitButton);
+  record({ stage: 'submitButton', outcome: submit ? 'found' : 'missing', selectorIndex: submit?.selectorIndex });
+  if (!submit) {
+    return { ready: false, status: 'manual_required', detail: mode.dryRun
+      ? 'The Send control was unavailable.' : 'The send control was unavailable. Send the pre-filled query manually.' };
+  }
+  return { ready: true, composer: composer.element, submit: submit.element };
+}
+
+async function checkLaunch(adapter: ProviderAdapter, invalidated: AbortSignal): Promise<LaunchCheckResult & { steps: LaunchStep[] }> {
+  const { steps, record } = collectLaunchSteps();
+  const signal = AbortSignal.any([invalidated, AbortSignal.timeout(LAUNCH_CHECK_TIMEOUT_MS)]);
+  try {
+    if (active || classifyProviderPage(location.href, adapter.id).kind !== 'entry') {
+      record({ stage: 'result', outcome: 'blocked' });
+      return { ready: false, detail: 'The check needs a new provider chat.', steps };
+    }
+    const result = await prepareLaunch(adapter, LAUNCH_CHECK_QUERY, signal, record, { dryRun: true });
+    record({ stage: 'result', outcome: result.ready ? 'dry_run_ready' : 'blocked' });
+    return { ready: result.ready, detail: result.ready
+      ? 'Research mode and the sample draft verified. Stopped before Send.' : result.detail, steps };
+  } catch {
+    record({ stage: 'result', outcome: signal.aborted ? 'timed_out' : 'failed' });
+    return { ready: false, detail: signal.aborted ? 'The provider did not finish setup in time.' : 'The provider check could not finish setup.', steps };
+  }
+}
+
+async function automate(run: ActiveRun, record: RecordLaunchStep): Promise<void> {
   const { adapter } = run;
   const submissionBaseline = run.finalResponseBaseline;
   if (run.status === 'pending') await report('opening');
   if (run.status !== 'setting_mode') await report('awaiting_ready');
-  let composer: HTMLElement | null = null;
-  for (let attempt = 0; attempt < 2 && !composer; attempt += 1) {
-    if (findElement(adapter.selectors.loginWall)) return report('unauthenticated', `Not signed in to ${adapter.label}.`);
-    if (findTrustedPageQuotaNotice(adapter, candidateResponseRoots(adapter))) {
-      return report('quota_exhausted', `${adapter.label} deep research limit reached.`);
-    }
-    composer = await waitFor(() => findElement(adapter.selectors.composer), 15_000);
-    assertCurrent(run);
-    if (!composer && attempt === 0) await delay(2000);
-    assertCurrent(run);
-  }
-  if (!composer) return prefillOnly('Page did not become ready after two attempts.');
-
-  if (run.status !== 'setting_mode') await report('setting_mode');
-  if (!findElement(adapter.selectors.modeConfirmed)) {
-    const entry = findElement(adapter.selectors.modeEntry);
-    if (!entry) return prefillOnly('Could not find the deep research mode control.');
-    entry.click();
-    const option = await waitFor(() => findElement(adapter.selectors.modeOption), 3000);
-    assertCurrent(run);
-    if (!option) return prefillOnly('Could not find the deep research mode option.');
-    option.click();
-    const confirmed = await waitFor(() => findElement(adapter.selectors.modeConfirmed), 3000);
-    assertCurrent(run);
-    if (!confirmed) return prefillOnly('Could not confirm deep research mode. Set it manually and send.');
-  }
-
-  await report('submitting');
-  if (!(await injectQuery(composer, adapter.composerKind, run.submittedQuery))) {
-    return prefillOnly('Could not enter the complete query. Paste it manually.');
-  }
+  const preparation = await prepareLaunch(adapter, run.submittedQuery, run.abort.signal, record, {
+    dryRun: false,
+    async reportPhase(status) { if (run.status !== status) await report(status); },
+  });
   assertCurrent(run);
-  run.submissionAttempted = true;
-  if (adapter.submitStrategy === 'enter') submitWithEnter(composer);
-  else {
-    const submit = findElement(adapter.selectors.submitButton);
-    if (!submit || !isVisible(submit)) return prefillOnly('The send control was unavailable. Send the pre-filled query manually.');
-    submit.click();
+  if (!preparation.ready) {
+    record({ stage: 'result', outcome: 'blocked' });
+    if (preparation.status !== 'manual_required') return report(preparation.status, preparation.detail);
+    run.manualSetupRequired = true;
+    beginMonitoring();
+    reportEventually('manual_required', preparation.detail);
+    return;
   }
+  const { composer, submit } = preparation;
+  run.submissionAttempted = true;
+  record({ stage: 'result', outcome: 'ready_to_send' });
+  if (submit) submit.click();
+  else submitWithEnter(composer);
   const submitted = await waitFor(() => {
     const text = composer instanceof HTMLTextAreaElement ? composer.value : composer.textContent ?? '';
     const latestResponse = candidateResponseRoots(adapter).at(-1) ?? null;
@@ -250,10 +364,12 @@ async function automate(): Promise<void> {
   assertCurrent(run);
   beginMonitoring();
   if (!submitted) {
+    record({ stage: 'result', outcome: 'unconfirmed' });
     reportEventually('manual_required', 'The query may not have sent. Check the provider tab.');
     return;
   }
   observeConversation(run);
+  record({ stage: 'result', outcome: 'submitted' });
   reportEventually('researching', undefined, Date.now());
 }
 
@@ -946,8 +1062,11 @@ async function runAutomation(run: ActiveRun): Promise<void> {
   if (run.automationInFlight || run.submissionAttempted || run.manualSetupRequired || run.stopped || run.captureSent
     || !isSetupProviderStatus(run.status)) return;
   run.automationInFlight = true;
-  try { await automate(); }
+  const { steps, record } = collectLaunchSteps();
+  record({ stage: 'attachment', outcome: 'found' });
+  try { await automate(run, record); }
   catch (error) {
+    record({ stage: 'result', outcome: run.abort.signal.aborted ? 'stopped' : 'failed' });
     if (active === run && !run.stopped && !(error instanceof ContentMessageError)) {
       run.manualSetupRequired = true;
       reportEventually('manual_required', 'Automatic setup could not finish. Check the provider tab before sending.');
@@ -957,6 +1076,7 @@ async function runAutomation(run: ActiveRun): Promise<void> {
   finally {
     run.automationInFlight = false;
     if (active === run) beginMonitoring();
+    void sendContentMessage({ type: 'content:launch-trace', runId: run.id, provider: run.adapter.id, steps });
   }
 }
 
@@ -1055,8 +1175,12 @@ export default defineContentScript({
   main(ctx) {
     const provider = providerFromLocation(location);
     if (!provider) return;
+    const invalidated = new AbortController();
     const listener = async (message: BackgroundEvent) => {
       if (message.type === 'content:ping' && message.provider === provider) return { ok: true };
+      if (message.type === 'content:check-launch' && message.provider === provider) {
+        return checkLaunch(ADAPTERS[provider], invalidated.signal);
+      }
       if (message.type === 'content:start' && message.provider === provider) {
         // Acknowledges attachment, not completion of setup. A worker must never
         // wait for the same worker's state-report retries to finish.
@@ -1098,6 +1222,7 @@ export default defineContentScript({
     };
     browser.runtime.onMessage.addListener(listener);
     ctx?.onInvalidated(() => {
+      invalidated.abort();
       browser.runtime.onMessage.removeListener(listener);
       if (active) stopRun(active);
     });

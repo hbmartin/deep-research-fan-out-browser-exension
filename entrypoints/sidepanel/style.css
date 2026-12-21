@@ -63,6 +63,10 @@ button.danger { border: 1px solid #fecdca; background: #fff6f5; color: #b42318; 
 .run-id { align-self: center; margin-left: auto; color: #667085; font: 11px ui-monospace, monospace; }
 .diagnostics { margin-top: 20px; border-top: 1px solid #c9d0d9; padding-top: 12px; }
 .diagnostics summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.launch-check { border-block: 1px solid #c9d0d9; margin-top: 12px; padding: 10px 0; }
+.launch-check select { font: inherit; padding: 4px 6px; border-radius: 6px; }
+.launch-check .actions:first-of-type { margin-top: 0; }
+.launch-check .actions:empty, .launch-check .detail:empty { display: none; }
 .diagnostics pre { max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.6 ui-monospace, monospace; }
 @media (prefers-color-scheme: dark) {
   .run-id { color: #98a2b3; }

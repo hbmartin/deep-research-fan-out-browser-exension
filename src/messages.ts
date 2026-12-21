@@ -1,4 +1,5 @@
 import type { readDiagnostics } from './diagnostics';
+import type { LaunchCheckResult, LaunchStep } from './launch-trace';
 import type { CaptureJob, CapturedResearchTrail, DomCitation, ProviderId, ProviderRunStatus, Run, RunId } from './types';
 
 export interface CurrentResponseSnapshot {
@@ -33,10 +34,12 @@ export type RuntimeRequest =
   | { type: 'provider:save'; runId: RunId; provider: ProviderId; attemptId?: string }
   | { type: 'provider:resolve-save'; runId: RunId; provider: ProviderId; attemptId: string; action: 'confirm' | 'dismiss' | 'copy' }
   | { type: 'diagnostics:read' | 'diagnostics:clear' }
+  | { type: 'diagnostics:check-launch'; provider: ProviderId }
   | { type: 'provider:retry-capture'; runId: RunId; provider: ProviderId }
   | { type: 'provider:copy-retained-job'; runId: RunId; provider: ProviderId }
   | { type: 'provider:discard-blocked-job'; runId: RunId; provider: ProviderId }
   | { type: 'content:hello'; provider: ProviderId; url: string }
+  | { type: 'content:launch-trace'; runId: RunId; provider: ProviderId; steps: LaunchStep[] }
   | { type: 'content:state'; runId: RunId; provider: ProviderId; status: ProviderRunStatus; detail?: string; submittedAt?: number; reason?: ContentStateReason; conversationKey?: string }
   | { type: 'content:capture'; runId: RunId; provider: ProviderId; conversationKey?: string; domMarkdown: string; domCitations: DomCitation[]; researchTrail?: CapturedResearchTrail; title?: string; copyControlObserved?: boolean }
   | { type: 'capture:clipboard-read'; requestId: string }
@@ -46,7 +49,7 @@ export type RuntimeRequest =
   | { type: 'capture:offscreen-result'; requestId: string; ok: boolean; text?: string; error?: string };
 
 export type RuntimeResponse =
-  | { ok: true; diagnostics?: Awaited<ReturnType<typeof readDiagnostics>>; runs?: Run[]; run?: Run; job?: CaptureJob; providerState?: ProviderSnapshot }
+  | { ok: true; diagnostics?: Awaited<ReturnType<typeof readDiagnostics>>; launchCheck?: LaunchCheckResult & { checkId: string; tabId?: number }; runs?: Run[]; run?: Run; job?: CaptureJob; providerState?: ProviderSnapshot }
   | { ok: false; error: string; code?: RuntimeErrorCode; providerState?: ProviderSnapshot };
 
 export type BackgroundEvent = { type: 'runs:changed'; runs: Run[] } | {
@@ -63,7 +66,7 @@ export type BackgroundEvent = { type: 'runs:changed'; runs: Run[] } | {
   researchTimedOutAt?: number;
   conversationKey?: string;
   captureAccepted?: boolean;
-} | { type: 'content:ping'; provider: ProviderId }
+} | { type: 'content:ping' | 'content:check-launch'; provider: ProviderId }
   | { type: 'capture:dom-current'; provider: ProviderId; runId?: RunId; conversationKey?: string }
   | { type: 'capture:copy-now'; jobId: string; conversationKey?: string; expiresAt: number }
   | { type: 'content:stop'; runId: RunId };

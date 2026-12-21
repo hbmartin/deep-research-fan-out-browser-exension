@@ -26,10 +26,12 @@ export interface ProviderAdapter {
   quotaResponsePattern: RegExp;
   /** Verified post-click success marker. */
   copySuccessSelector?: string;
+  unavailableResearchMessage?: string;
   selectors: {
     composer: SelectorChain;
     submitButton: SelectorChain;
     modeEntry: SelectorChain;
+    modeSubmenu?: SelectorChain;
     modeOption: SelectorChain;
     modeConfirmed: SelectorChain;
     streamingIndicator: SelectorChain;
@@ -61,18 +63,25 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
   chatgpt: {
     // Success markers verified in tests/fixtures/chatgpt-copy-feedback.json.
     copySuccessSelector: '[data-copy-state="copied"], svg use[href="#lightweight-conversation-check"]',
-    id: 'chatgpt', label: 'ChatGPT', version: 'chatgpt@0.2.1', origin: 'https://chatgpt.com', entryUrl: 'https://chatgpt.com/',
+    id: 'chatgpt', label: 'ChatGPT', version: 'chatgpt@0.2.2', origin: 'https://chatgpt.com', entryUrl: 'https://chatgpt.com/',
     entryPathPatterns: [/^\/$/],
     conversationPathPatterns: [/^\/c\/[^/]+$/, /^\/g\/[^/]+\/c\/[^/]+$/],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
     clarifyingPromptPattern: /^(?:(?:great|thanks|thank you|sure|certainly|absolutely|of course|i can help with that)[^.!?]{0,120}[.!?—,:-]\s*)?(?:before i begin\b|could you (?:please )?(?:clarify|specify)\b)/i,
     progressResponsePattern: commonProgressResponse,
     quotaResponsePattern: commonQuotaResponse,
+    unavailableResearchMessage: 'ChatGPT did not show Deep research. If Instant is available, switch to it and reopen the + menu.',
     selectors: {
       composer: [{ kind: 'testid', value: 'prompt-textarea' }, { kind: 'css', value: '#prompt-textarea' }, { kind: 'aria', role: 'textbox' }],
       submitButton: [{ kind: 'testid', value: 'send-button' }, { kind: 'aria', role: 'button', name: /send/i }],
-      modeEntry: [{ kind: 'aria', role: 'button', name: /tools|choose tools|deep research/i }, { kind: 'text', value: /tools/i }],
-      modeOption: [{ kind: 'aria', role: 'menuitem', name: /deep research/i }, { kind: 'text', value: /^deep research$/i }],
+      modeEntry: [
+        { kind: 'aria', role: 'button', name: /^(?:add files and more|choose tools|tools|deep research)$/i },
+      ],
+      modeOption: [
+        { kind: 'aria', role: 'menuitemcheckbox', name: /^deep research\b/i },
+        { kind: 'aria', role: 'menuitem', name: /^deep research\b/i },
+        { kind: 'aria', role: 'button', name: /^deep research\b/i },
+      ],
       modeConfirmed: [{ kind: 'css', value: '[data-testid="deep-research-pill"]' }, { kind: 'css', value: 'button[aria-pressed="true"][aria-label*="deep research" i]' }, { kind: 'css', value: '[data-state="on"][aria-label*="deep research" i]' }],
       streamingIndicator: [{ kind: 'testid', value: 'stop-button' }, { kind: 'aria', role: 'button', name: /stop generating|stop streaming/i }],
       finalMessageRoot: [{ kind: 'css', value: '[data-message-author-role="assistant"]', pick: 'last' }],
@@ -84,7 +93,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     },
   },
   claude: {
-    id: 'claude', label: 'Claude', version: 'claude@0.1.1', origin: 'https://claude.ai', entryUrl: 'https://claude.ai/new',
+    id: 'claude', label: 'Claude', version: 'claude@0.1.2', origin: 'https://claude.ai', entryUrl: 'https://claude.ai/new',
     entryPathPatterns: [/^\/new$/],
     conversationPathPatterns: [/^\/chat\/[^/]+$/],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
@@ -93,8 +102,15 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     selectors: {
       composer: [{ kind: 'css', value: '[contenteditable="true"][role="textbox"]' }, { kind: 'aria', role: 'textbox' }],
       submitButton: [{ kind: 'aria', role: 'button', name: /send message|send/i }],
-      modeEntry: [{ kind: 'aria', role: 'button', name: /research|mode|tools/i }, { kind: 'text', value: /research/i }],
-      modeOption: [{ kind: 'aria', role: 'menuitem', name: /research/i }, { kind: 'text', value: /research/i }],
+      modeEntry: [
+        { kind: 'testid', value: 'chat-input-attach' },
+        { kind: 'aria', role: 'button', name: /^(?:add files, connectors, and more|research mode|research|tools)$/i },
+      ],
+      modeOption: [
+        { kind: 'testid', value: 'add-menu-research' },
+        { kind: 'aria', role: 'menuitemcheckbox', name: /^research$/i },
+        { kind: 'aria', role: 'menuitem', name: /^research$/i },
+      ],
       modeConfirmed: [{ kind: 'css', value: 'button[aria-pressed="true"][aria-label*="research" i]' }, { kind: 'css', value: '[data-state="on"][aria-label*="research" i]' }, { kind: 'css', value: '[data-testid*="research"][aria-pressed="true"]' }],
       streamingIndicator: [{ kind: 'aria', role: 'button', name: /stop response|stop/i }],
       finalMessageRoot: [{ kind: 'css', value: '[data-is-streaming="false"]', pick: 'last' }, { kind: 'css', value: 'div[data-testid="assistant-message"]', pick: 'last' }],
@@ -105,7 +121,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     },
   },
   gemini: {
-    id: 'gemini', label: 'Gemini', version: 'gemini@0.1.2', origin: 'https://gemini.google.com', entryUrl: 'https://gemini.google.com/app',
+    id: 'gemini', label: 'Gemini', version: 'gemini@0.1.3', origin: 'https://gemini.google.com', entryUrl: 'https://gemini.google.com/app',
     entryPathPatterns: [/^\/(?:u\/\d+\/)?app$/],
     conversationPathPatterns: [/^\/(?:u\/\d+\/)?app\/(?!download$)[^/]+$/],
     authenticationOrigins: ['https://accounts.google.com'],
@@ -115,9 +131,18 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     selectors: {
       composer: [{ kind: 'css', value: 'rich-textarea [contenteditable="true"]' }, { kind: 'aria', role: 'textbox' }],
       submitButton: [{ kind: 'aria', role: 'button', name: /send message|send/i }],
-      modeEntry: [{ kind: 'aria', role: 'button', name: /tools|deep research/i }, { kind: 'text', value: /deep research/i }],
-      modeOption: [{ kind: 'aria', role: 'menuitem', name: /deep research/i }, { kind: 'text', value: /^deep research$/i }],
-      modeConfirmed: [{ kind: 'css', value: 'button[aria-pressed="true"][aria-label*="deep research" i]' }, { kind: 'css', value: '[data-test-id="deep-research-chip"]' }, { kind: 'css', value: '[data-state="selected"][aria-label*="deep research" i]' }],
+      modeEntry: [{ kind: 'aria', role: 'button', name: /^(?:upload & tools|tools|deep research)$/i }],
+      modeSubmenu: [{ kind: 'aria', role: 'menuitem', name: /^more tools$/i }],
+      modeOption: [
+        { kind: 'aria', role: 'menuitemcheckbox', name: /^deep research$/i },
+        { kind: 'aria', role: 'menuitem', name: /^deep research$/i },
+      ],
+      modeConfirmed: [
+        { kind: 'css', value: '.gem-attachment-content button[aria-label="close Deep research" i]' },
+        { kind: 'css', value: 'button[aria-pressed="true"][aria-label*="deep research" i]' },
+        { kind: 'css', value: '[data-test-id="deep-research-chip"]' },
+        { kind: 'css', value: '[data-state="selected"][aria-label*="deep research" i]' },
+      ],
       streamingIndicator: [{ kind: 'aria', role: 'button', name: /stop response|stop/i }, { kind: 'text', value: new RegExp(`^(?:researching|thinking|working on it)${streamingSuffix}$`, 'i') }],
       finalMessageRoot: [{ kind: 'css', value: 'model-response', pick: 'last' }, { kind: 'css', value: '[data-test-id="model-response"]', pick: 'last' }],
       copyButton: commonCopyButton,
@@ -129,18 +154,26 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     },
   },
   grok: {
-    id: 'grok', label: 'Grok', version: 'grok@0.2.2', origin: 'https://grok.com', entryUrl: 'https://grok.com/',
+    id: 'grok', label: 'Grok', version: 'grok@0.2.3', origin: 'https://grok.com', entryUrl: 'https://grok.com/',
     entryPathPatterns: [/^\/$/],
     conversationPathPatterns: [/^\/c\/[^/]+$/],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
     progressResponsePattern: commonProgressResponse,
     quotaResponsePattern: commonQuotaResponse,
+    unavailableResearchMessage: 'Grok did not show a dedicated DeepSearch control. Open the tab to continue manually.',
     selectors: {
       composer: [{ kind: 'css', value: '[contenteditable="true"][role="textbox"]' }, { kind: 'aria', role: 'textbox' }],
       submitButton: [{ kind: 'aria', role: 'button', name: /submit|send/i }],
-      modeEntry: [{ kind: 'aria', role: 'button', name: /deepsearch|deep research|mode/i }, { kind: 'text', value: /deepsearch|deep research/i }],
-      modeOption: [{ kind: 'aria', role: 'menuitem', name: /deepsearch|deep research/i }, { kind: 'text', value: /deepsearch|deep research/i }],
-      modeConfirmed: [{ kind: 'css', value: 'button[aria-pressed="true"][aria-label*="deep" i]' }, { kind: 'css', value: '[data-state="on"][aria-label*="deep" i]' }, { kind: 'css', value: '[data-testid*="deep"][aria-pressed="true"]' }],
+      modeEntry: [{ kind: 'aria', role: 'button', name: /^(?:deep\s?search|deep research|select mode|switch mode|mode)$/i }],
+      modeOption: [
+        { kind: 'aria', role: 'menuitemcheckbox', name: /^(?:deep\s?search|deep research)\b/i },
+        { kind: 'aria', role: 'menuitem', name: /^(?:deep\s?search|deep research)\b/i },
+      ],
+      modeConfirmed: [
+        { kind: 'css', value: 'button[aria-pressed="true"]:is([aria-label="DeepSearch" i], [aria-label="Deep Search" i], [aria-label="Deep Research" i])' },
+        { kind: 'css', value: '[data-state="on"]:is([aria-label="DeepSearch" i], [aria-label="Deep Search" i], [aria-label="Deep Research" i])' },
+        { kind: 'css', value: '[data-testid="deepsearch"][aria-pressed="true"], [data-testid="deep-search"][aria-pressed="true"]' },
+      ],
       streamingIndicator: [{ kind: 'aria', role: 'button', name: /stop/i }, { kind: 'text', value: new RegExp(`^(?:searching|thinking|researching)${streamingSuffix}$`, 'i') }],
       finalMessageRoot: [{ kind: 'css', value: '[data-testid="assistant-message"]', pick: 'last' }, { kind: 'css', value: 'article', pick: 'last' }],
       copyButton: [{ kind: 'aria', role: 'button', name: /^copy response$/i, pick: 'last' }],

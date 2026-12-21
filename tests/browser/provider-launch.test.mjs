@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+
+const root = fileURLToPath(new URL('../../', import.meta.url));
+const fixtureDir = join(root, 'tests/fixtures/provider-launch');
+const providers = new Map([
+  ['chatgpt.com', 'chatgpt'],
+  ['claude.ai', 'claude'],
+  ['gemini.google.com', 'gemini'],
+  ['grok.com', 'grok'],
+]);
+const sample = 'Compare two ways to reduce food waste at home.\nSummarize the evidence.';
+const query = 'Compare bicycle commuting times.\nUse two public data sources.';
+
+async function openFixtureBrowser(t) {
+  const temp = await mkdtemp(join(tmpdir(), 'fan-out-browser-test-'));
+  let browser;
+  let server;
+  t.after(async () => {
+    try { await browser?.close(); }
+    finally {
+      if (server?.listening) await new Promise((resolve) => server.close(resolve));
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+  const extension = join(temp, 'extension');
+  await mkdir(extension);
+  const { version } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+  execFileSync('unzip', ['-q', join(root, '.output', `deep-research-fan-out-${version}-chrome.zip`), '-d', extension]);
+
+  // The package uses HTTPS provider origins. Route them to a private loopback fixture server.
+  const key = join(temp, 'fixture.key');
+  const cert = join(temp, 'fixture.crt');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key,
+    '-out', cert, '-days', '1', '-subj', '/CN=provider-fixture'], { stdio: 'ignore' });
+  const script = await readFile(join(fixtureDir, 'page.js'));
+  const markup = new Map(await Promise.all([...providers.values()].map(async (provider) => [
+    provider, await readFile(join(fixtureDir, `${provider}.html`), 'utf8'),
+  ])));
+  let scenario = 'supported';
+  server = createServer({ key: await readFile(key), cert: await readFile(cert) }, (request, response) => {
+    const provider = providers.get(request.headers.host);
+    if (!provider) return response.writeHead(404).end();
+    if (request.url === '/fixture.js') return response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(script);
+    response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(
+      `<!doctype html><meta charset="utf-8"><title>${provider} fixture</title>
+      <style>[contenteditable] { min-height: 24px } gem-menu-item, [role=menuitemcheckbox] { display: block }</style>
+      <body data-provider="${provider}" data-scenario="${scenario}">${markup.get(provider)}<script src="/fixture.js"></script></body>`,
+    );
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const endpoint = `127.0.0.1:${server.address().port}`;
+  const hostRules = [...providers.keys()].map((host) => `MAP ${host} ${endpoint}`).concat('MAP * ~NOTFOUND').join(',');
+  const executablePath = process.env.CHROMIUM_EXECUTABLE;
+  browser = await chromium.launchPersistentContext(join(temp, 'profile'), {
+    ...(executablePath ? { executablePath } : { channel: 'chromium' }),
+    headless: true,
+    args: [
+      `--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
+      `--host-resolver-rules=${hostRules}`, '--no-proxy-server', '--ignore-certificate-errors',
+    ],
+  });
+  browser.setDefaultTimeout(12_000);
+  const worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
+  const panel = browser.pages()[0] ?? await browser.newPage();
+  await panel.goto(`chrome-extension://${new URL(worker.url()).hostname}/sidepanel.html`);
+  return { browser, panel, version, useScenario: (value) => { scenario = value; } };
+}
+
+function diagnostics(panel) {
+  return panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'diagnostics:read' })).diagnostics);
+}
+
+function providerTabs(browser) {
+  return new Map(browser.pages().flatMap((tab) => {
+    const provider = providers.get(new URL(tab.url()).hostname);
+    return provider ? [[provider, tab]] : [];
+  }));
+}
+
+async function readFixture(tab) {
+  return tab.evaluate(() => ({
+    ...window.fixtureState,
+    draft: document.getElementById('prompt-textarea').innerText.trim(),
+  }));
+}
+
+test('Chromium package verifies launch, previews it without Send, and traces both', { timeout: 90_000 }, async (t) => {
+  const { browser, panel, version, useScenario } = await openFixtureBrowser(t);
+  await panel.getByText('Local diagnostics', { exact: true }).click();
+  const testStatus = panel.locator('.launch-check').getByRole('status');
+  const editor = panel.getByLabel('Research query');
+  await editor.fill('Unsaved side-panel draft');
+
+  async function dryRun(provider, expectedDetail) {
+    await panel.getByLabel('Provider to test').selectOption(provider);
+    await panel.getByRole('button', { name: 'Test provider setup' }).click();
+    await testStatus.filter({ hasText: expectedDetail }).waitFor();
+    const checkId = (await testStatus.innerText()).match(/Check ([a-f0-9]{8})/)[1];
+    const tab = providerTabs(browser).get(provider);
+    assert.ok(tab, `Expected a new ${provider} test tab`);
+    const trace = (await diagnostics(panel)).events.filter((event) => event.launch?.checkId === checkId);
+    const state = await readFixture(tab);
+    assert.deepEqual(state.sent, [], `Dry run must never send on ${provider}`);
+    assert.ok(trace.every((event) => event.provider === provider && !event.runId));
+    assert.ok(trace.some((event) => event.launch.adapterVersion.startsWith(provider + '@')));
+    await tab.close();
+    return { state, trace };
+  }
+
+  for (const provider of providers.values()) {
+    const { state, trace } = await dryRun(provider, 'Stopped before Send');
+    assert.equal(state.mode, true);
+    assert.equal(state.draft, sample);
+    assert.equal(state.paste, 1);
+    assert.equal(state.voice, 0);
+    assert.equal(trace.at(-1).launch.outcome, 'dry_run_ready');
+    assert.ok(trace.some((event) => event.launch.stage === 'modeConfirmed' && event.launch.selector));
+    if (provider === 'gemini') {
+      assert.ok(trace.some((event) => event.launch.stage === 'modeSubmenu' && event.launch.outcome === 'opened'));
+      assert.ok(trace.some((event) => event.launch.insertion === 'native' && event.launch.outcome === 'matched'));
+    }
+  }
+  assert.equal(await editor.inputValue(), 'Unsaved side-panel draft');
+  assert.deepEqual(await panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs), []);
+
+  useScenario('changed-draft');
+  const changed = await dryRun('gemini', 'Could not verify the draft');
+  assert.equal(changed.state.paste, 1);
+  assert.equal(changed.state.beforeInput, 0);
+  assert.equal(changed.state.nativeInput, 0);
+  assert.ok(changed.trace.some((event) => event.launch.insertion === 'paste' && event.launch.outcome === 'changed'));
+  assert.equal(changed.trace.at(-1).launch.outcome, 'blocked');
+
+  useScenario('existing-draft');
+  const existing = await dryRun('gemini', 'The test tab already contains a draft');
+  assert.equal(existing.state.draft, 'Existing draft from the account.');
+  assert.equal(existing.state.opens, 0);
+  assert.equal(existing.state.paste, 0);
+  assert.ok(existing.trace.some((event) => event.launch.outcome === 'draft_present'));
+
+  useScenario('unavailable');
+  await editor.fill(query);
+  await panel.getByRole('button', { name: 'Run deep research', exact: true }).click();
+  let snapshot = await diagnostics(panel);
+  const completedProviders = () => new Set(snapshot.events
+    .filter((event) => event.runId && event.launch?.stage === 'result' && ['submitted', 'blocked'].includes(event.launch.outcome))
+    .map((event) => event.provider));
+  const deadline = Date.now() + 15_000;
+  while (completedProviders().size !== providers.size && Date.now() < deadline) {
+    await delay(100);
+    snapshot = await diagnostics(panel);
+  }
+  const traced = snapshot.events.filter((event) => event.runId);
+  assert.equal(completedProviders().size, providers.size, `Normal launch traces were incomplete. ${JSON.stringify(traced)}`);
+  for (const [provider, tab] of providerTabs(browser)) {
+    const state = await readFixture(tab);
+    const events = snapshot.events.filter((event) => event.runId && event.provider === provider);
+    assert.equal(state.paste, 1, `${provider} ${JSON.stringify({ state, events })}`);
+    if (provider === 'gemini' || provider === 'claude') {
+      assert.deepEqual(state.sent, [{ text: query, mode: true }], provider);
+    } else {
+      assert.deepEqual(state.sent, [], provider);
+      assert.equal(state.draft, query, provider);
+      if (provider === 'grok') assert.equal(state.opens, 0, 'Ordinary model picker stays closed');
+    }
+  }
+  assert.equal(providerTabs(browser).size, 4);
+  assert.equal(snapshot.version, version);
+  assert.match(snapshot.browserEngine, /^Chromium\//);
+  assert.equal(snapshot.pending.saves, 0);
+  const exported = JSON.stringify(snapshot);
+  for (const privateText of [sample.split('\n')[0], query.split('\n')[0], 'Existing draft from the account.', 'https://']) {
+    assert.ok(!exported.includes(privateText), `Diagnostics retained private data matching ${privateText}`);
+  }
+});
