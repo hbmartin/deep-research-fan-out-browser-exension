@@ -13,11 +13,19 @@ const selectedIndicator = {
 function chooseResearch() {
   state.mode = true;
   if (provider === 'grok') el('deep').setAttribute('aria-pressed', 'true');
-  else el('research').innerHTML = selectedIndicator[provider];
+  else if (provider !== 'gemini' || scenario === 'changed-draft') {
+    el('research').innerHTML = selectedIndicator[provider];
+  }
   el('menu').replaceChildren();
+  el('tools')?.setAttribute('aria-expanded', 'false');
 }
 
 if (scenario === 'existing-draft' && provider === 'gemini') editor.innerText = 'Existing draft from the account.';
+if (scenario === 'duplicated-sample' && provider === 'chatgpt') {
+  const sample = 'Compare two ways to reduce food waste at home.\nSummarize the evidence.';
+  editor.innerText = sample + sample;
+}
+if (provider === 'grok') setTimeout(() => editor.setAttribute('contenteditable', 'true'), 250);
 if (provider === 'grok' && scenario === 'supported') {
   el('model').insertAdjacentHTML('afterend', '<button id="deep" aria-label="DeepSearch" aria-pressed="false">DeepSearch</button>');
   el('deep').addEventListener('click', chooseResearch);
@@ -27,7 +35,12 @@ el('model')?.addEventListener('click', () => {
   el('menu').innerHTML = '<button role="menuitemcheckbox">Expert</button>';
 });
 el('voice')?.addEventListener('click', () => state.voice++);
-el('tools')?.addEventListener('click', () => {
+function toggleTools() {
+  if (el('tools').getAttribute('aria-expanded') === 'true') {
+    el('tools').setAttribute('aria-expanded', 'false');
+    el('menu').replaceChildren();
+    return;
+  }
   state.opens++;
   el('tools').setAttribute('aria-expanded', 'true');
   el('menu').innerHTML = {
@@ -41,10 +54,14 @@ el('tools')?.addEventListener('click', () => {
     if (event.key !== 'ArrowRight' || event.keyCode !== 39 || el('choice')) return;
     el('more').setAttribute('aria-expanded', 'true');
     el('menu').insertAdjacentHTML('beforeend',
-      '<gem-menu-item id="choice" role="menuitemcheckbox" aria-checked="false" aria-description="Get detailed reports">Deep research</gem-menu-item>');
+      `<gem-menu-item id="choice" role="menuitemcheckbox" aria-checked="${state.mode}" aria-description="Get detailed reports">Deep research</gem-menu-item>`);
     el('choice').addEventListener('click', chooseResearch);
   });
-});
+}
+if (provider === 'claude') {
+  // The attachment trigger opens on ArrowDown, not on a click-only event.
+  el('tools').addEventListener('keydown', (event) => { if (event.key === 'ArrowDown') toggleTools(); });
+} else el('tools')?.addEventListener('click', toggleTools);
 editor.addEventListener('paste', (event) => {
   state.paste++;
   // Cover native fallback and a paste handler that commits in a microtask.
@@ -52,7 +69,8 @@ editor.addEventListener('paste', (event) => {
   event.preventDefault();
   const text = event.clipboardData.getData('text/plain');
   queueMicrotask(() => {
-    editor.innerText = scenario === 'changed-draft' && provider === 'gemini' ? text + '\n' + text : text;
+    editor.innerText = scenario === 'changed-draft' && provider === 'gemini' ? text + '\n' + text
+      : provider === 'chatgpt' ? editor.innerText + text : text;
   });
 });
 editor.addEventListener('beforeinput', () => state.beforeInput++);

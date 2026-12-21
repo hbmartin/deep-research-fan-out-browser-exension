@@ -120,17 +120,23 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
     const { state, trace } = await dryRun(provider, 'Stopped before Send');
     assert.equal(state.mode, true);
     assert.equal(state.draft, sample);
-    assert.equal(state.paste, 1);
+    assert.equal(state.paste, provider === 'chatgpt' ? 0 : 1);
     assert.equal(state.voice, 0);
     assert.equal(trace.at(-1).launch.outcome, 'dry_run_ready');
-    assert.ok(trace.some((event) => event.launch.stage === 'modeConfirmed' && event.launch.selector));
     if (provider === 'gemini') {
       assert.ok(trace.some((event) => event.launch.stage === 'modeSubmenu' && event.launch.outcome === 'opened'));
+      assert.ok(trace.some((event) => event.launch.stage === 'modeOption' && event.launch.outcome === 'confirmed'));
       assert.ok(trace.some((event) => event.launch.insertion === 'native' && event.launch.outcome === 'matched'));
-    }
+    } else assert.ok(trace.some((event) => event.launch.stage === 'modeConfirmed' && event.launch.selector));
   }
   assert.equal(await editor.inputValue(), 'Unsaved side-panel draft');
   assert.deepEqual(await panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs), []);
+
+  useScenario('duplicated-sample');
+  const repaired = await dryRun('chatgpt', 'Sample draft verified');
+  assert.equal(repaired.state.draft, sample);
+  assert.equal(repaired.state.paste, 0);
+  assert.ok(repaired.trace.some((event) => event.launch.insertion === 'native' && event.launch.outcome === 'matched'));
 
   useScenario('changed-draft');
   const changed = await dryRun('gemini', 'Could not verify the draft');
@@ -164,7 +170,7 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
   for (const [provider, tab] of providerTabs(browser)) {
     const state = await readFixture(tab);
     const events = snapshot.events.filter((event) => event.runId && event.provider === provider);
-    assert.equal(state.paste, 1, `${provider} ${JSON.stringify({ state, events })}`);
+    assert.equal(state.paste, provider === 'chatgpt' ? 0 : 1, `${provider} ${JSON.stringify({ state, events })}`);
     if (provider === 'gemini' || provider === 'claude') {
       assert.deepEqual(state.sent, [{ text: query, mode: true }], provider);
     } else {

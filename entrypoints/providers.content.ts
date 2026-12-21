@@ -4,7 +4,7 @@ import { tokenContainment } from '@/src/citations';
 import { createFinalResponseBaseline, createResponseSnapshot, domCitationCount, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, normalizeActivityText, responseFingerprint, shouldOpenSourceToggle, sourceToggleState, type FinalResponseBaseline, type ResponseSnapshot, type StableResponseCandidate } from '@/src/dom-capture';
 import { ContentMessageError, sendContentMessage } from '@/src/content-messaging';
 import { PROGRESS_TRAILING_DURATION } from '@/src/durations';
-import { hasOtherDraft, injectQuery, submitWithEnter } from '@/src/injection';
+import { draftMatches, hasOtherDraft, injectQuery, submitWithEnter } from '@/src/injection';
 import { collectLaunchSteps, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep, type RecordLaunchStep } from '@/src/launch-trace';
 import type { BackgroundEvent, ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot } from '@/src/messages';
 import { findAll, findElement, findElementMatch } from '@/src/selectors';
@@ -159,7 +159,7 @@ function waitFor<T>(predicate: () => T | null, timeoutMs: number, signal = activ
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve(null);
     const immediate = predicate();
-    if (immediate) return resolve(immediate);
+    if (immediate || timeoutMs === 0) return resolve(immediate);
     const started = Date.now();
     const localObserver = new MutationObserver(() => {
       const result = predicate();
@@ -182,16 +182,17 @@ function waitFor<T>(predicate: () => T | null, timeoutMs: number, signal = activ
   });
 }
 
-async function activateResearchMode(
-  adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep,
-): Promise<string | undefined> {
-  const { selectors, unavailableResearchMessage } = adapter;
-  const confirmed = () => findElementMatch(selectors.modeConfirmed);
-  const initialConfirmation = confirmed();
-  if (initialConfirmation) {
-    record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: initialConfirmation.selectorIndex });
-    return;
-  }
+function openMenuWithArrow(element: HTMLElement, key: 'ArrowDown' | 'ArrowRight'): void {
+  element.focus();
+  element.dispatchEvent(new KeyboardEvent('keydown', {
+    key, code: key, keyCode: key === 'ArrowDown' ? 40 : 39, bubbles: true, cancelable: true,
+  }));
+}
+
+async function findResearchControl(
+  adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep, timeoutMs: number,
+) {
+  const { selectors } = adapter;
   const entry = findElementMatch(selectors.modeEntry);
   record({ stage: 'modeEntry', outcome: entry ? 'found' : 'missing', selectorIndex: entry?.selectorIndex });
   const option = () => {
@@ -199,40 +200,84 @@ async function activateResearchMode(
     return match?.element === entry?.element ? null : match;
   };
   const submenu = () => selectors.modeSubmenu ? findElementMatch(selectors.modeSubmenu) : null;
+  const confirmed = () => findElementMatch(selectors.modeConfirmed);
   if (entry && entry.element.getAttribute('aria-expanded') !== 'true' && !option() && !submenu()) {
     signal.throwIfAborted();
-    entry.element.click();
+    if (adapter.modeEntryActivation === 'arrow-down' && entry.element.getAttribute('aria-haspopup') === 'menu') {
+      openMenuWithArrow(entry.element, 'ArrowDown');
+    } else entry.element.click();
     record({ stage: 'modeEntry', outcome: 'opened', selectorIndex: entry.selectorIndex });
   }
-  if (!entry && !option() && !submenu()) {
-    return unavailableResearchMessage ?? 'Could not find the deep research mode control.';
-  }
-  let choice = await waitFor(() => confirmed() ?? option() ?? submenu(), 3000, signal);
+  if (!entry && !option() && !submenu()) return { entry, choice: null, selected: null };
+  let choice = await waitFor(() => confirmed() ?? option() ?? submenu(), timeoutMs, signal);
   signal.throwIfAborted();
   if (choice && choice.element === submenu()?.element) {
-    choice.element.focus();
-    choice.element.dispatchEvent(new KeyboardEvent('keydown', {
-      key: 'ArrowRight', code: 'ArrowRight', keyCode: 39, bubbles: true, cancelable: true,
-    }));
+    openMenuWithArrow(choice.element, 'ArrowRight');
     record({ stage: 'modeSubmenu', outcome: 'opened', selectorIndex: choice.selectorIndex });
-    choice = await waitFor(() => confirmed() ?? option(), 3000, signal);
+    choice = await waitFor(() => confirmed() ?? option(), timeoutMs, signal);
     signal.throwIfAborted();
   }
-  const directConfirmation = confirmed();
-  if (directConfirmation) {
-    record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: directConfirmation.selectorIndex });
+  return { entry, choice, selected: confirmed() };
+}
+
+async function confirmResearchMode(
+  adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep, markerTimeoutMs = 0,
+): Promise<boolean> {
+  const marker = await waitFor(() => findElementMatch(adapter.selectors.modeConfirmed), markerTimeoutMs, signal);
+  signal.throwIfAborted();
+  if (marker) {
+    record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: marker.selectorIndex });
+    return true;
+  }
+  if (adapter.confirmModeInMenu) {
+    const { choice, selected } = await findResearchControl(adapter, signal, record, 1500);
+    const checked = choice?.element.getAttribute('role') === 'menuitemcheckbox'
+      && choice.element.getAttribute('aria-checked') === 'true';
+    if (checked) record({ stage: 'modeOption', outcome: 'confirmed', selectorIndex: choice.selectorIndex });
+    let closed = true;
+    const menuTrigger = () => findElement(adapter.selectors.modeEntry);
+    const entry = menuTrigger();
+    if (entry?.getAttribute('aria-expanded') === 'true') {
+      entry.click();
+      closed = Boolean(await waitFor(
+        () => menuTrigger()?.getAttribute('aria-expanded') === 'true' ? null : entry, 1000, signal,
+      ));
+      signal.throwIfAborted();
+    }
+    if (closed && (checked || selected)) {
+      record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: selected?.selectorIndex });
+      return true;
+    }
+  }
+  record({ stage: 'modeConfirmed', outcome: 'missing' });
+  return false;
+}
+
+async function activateResearchMode(
+  adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep,
+): Promise<string | undefined> {
+  const initial = findElementMatch(adapter.selectors.modeConfirmed);
+  if (initial) {
+    record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: initial.selectorIndex });
+    return;
+  }
+  const { entry, choice, selected } = await findResearchControl(adapter, signal, record, 3000);
+  if (selected) {
+    record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: selected.selectorIndex });
     return;
   }
   if (!choice) {
     record({ stage: 'modeOption', outcome: 'missing' });
-    return unavailableResearchMessage ?? 'Could not find the deep research mode option.';
+    return adapter.unavailableResearchMessage ?? (entry
+      ? 'Could not find the deep research mode option.' : 'Could not find the deep research mode control.');
   }
-  if (choice.element.getAttribute('aria-checked') !== 'true') choice.element.click();
-  record({ stage: 'modeOption', outcome: 'selected', selectorIndex: choice.selectorIndex });
-  const selected = await waitFor(confirmed, 3000, signal);
-  signal.throwIfAborted();
-  record({ stage: 'modeConfirmed', outcome: selected ? 'confirmed' : 'missing', selectorIndex: selected?.selectorIndex });
-  if (!selected) return 'Could not confirm deep research mode. Set it manually and send.';
+  if (choice.element.getAttribute('aria-checked') !== 'true') {
+    choice.element.click();
+    record({ stage: 'modeOption', outcome: 'selected', selectorIndex: choice.selectorIndex });
+  }
+  if (!(await confirmResearchMode(adapter, signal, record, adapter.confirmModeInMenu ? 300 : 3000))) {
+    return 'Could not confirm deep research mode. Set it manually and send.';
+  }
 }
 
 type LaunchPreparation =
@@ -270,7 +315,7 @@ async function prepareLaunch(
       record({ stage: 'draft', outcome: 'unavailable' });
       return { ready: false, status: 'manual_required', detail: 'The test tab moved away from the new chat.' };
     }
-    if (hasOtherDraft(element, query)) {
+    if (hasOtherDraft(element, query, adapter.id === 'chatgpt')) {
       record({ stage: 'draft', outcome: 'draft_present' });
       return { ready: false, status: 'manual_required', detail: 'The test tab already contains a draft. Open the test tab to review it.' };
     }
@@ -288,19 +333,26 @@ async function prepareLaunch(
   if (draftBlock) return draftBlock;
   if (!composer) record({ stage: 'draft', outcome: 'unavailable' });
   const filled = composer && await injectQuery(composer.element, adapter.composerKind, query,
-    (insertion, outcome) => record({ stage: 'draft', outcome, insertion }));
+    (insertion, outcome) => record({ stage: 'draft', outcome, insertion }), adapter.draftInsertion);
   signal.throwIfAborted();
   if (modeError) {
-    const detail = filled || mode.dryRun ? modeError : `${modeError} Check the draft and paste the query if needed.`;
+    const detail = mode.dryRun
+      ? `${modeError} ${filled ? 'Sample draft verified.' : 'Could not verify the sample draft.'}`
+      : filled ? modeError : `${modeError} Check the draft and paste the query if needed.`;
     return { ready: false, status: 'manual_required', detail };
   }
   if (!composer || !filled) {
     return { ready: false, status: 'manual_required', detail: mode.dryRun
       ? 'Could not verify the draft.' : 'Could not verify the draft. Check it or replace it with the query before sending.' };
   }
-  if (!findElement(selectors.modeConfirmed)) {
+  if (!(await confirmResearchMode(adapter, signal, record))) {
     record({ stage: 'modeConfirmed', outcome: 'cleared' });
     return { ready: false, status: 'manual_required', detail: 'Deep research mode was cleared during setup. Select it before sending.' };
+  }
+  composer = findElementMatch(selectors.composer);
+  if (!composer || !draftMatches(composer.element, query)) {
+    record({ stage: 'draft', outcome: composer ? 'changed' : 'unavailable' });
+    return { ready: false, status: 'manual_required', detail: 'The draft changed during the research mode check.' };
   }
   if (adapter.submitStrategy === 'enter') return { ready: true, composer: composer.element };
   const submit = findElementMatch(selectors.submitButton);
