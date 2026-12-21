@@ -22,4 +22,4 @@ The extension temporarily reads provider-generated report text from the clipboar
 
 ## Permissions
 
-Host access is limited to the four named provider sites and Gemini’s citation redirect host. The extension does not request access to all websites. See `STORE_LISTING.md` for a permission-by-permission explanation.
+Host access is limited to the four named provider sites, ChatGPT’s dedicated Deep Research plan frame, and Gemini’s citation redirect host. The extension does not request access to all websites. See `STORE_LISTING.md` for a permission-by-permission explanation.

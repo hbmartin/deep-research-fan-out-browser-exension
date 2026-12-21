@@ -62,17 +62,21 @@ const streamingDuration = DURATION_PATTERN;
 const streamingActivity = String.raw`(?:(?:reading|searching|reviewing|analy[sz]ing|browsing|checking|visiting|summari[sz]ing|collecting|consulting)\s+(?:the\s+)?(?:web|sites?|sources?|pages?|results?|documents?))`;
 const streamingSuffix = String.raw`(?:\s*(?:…|\.{1,3})|\s+(?:[·•—-]\s*)?(?:\d+\s+sources?|${streamingDuration}|${streamingActivity}))?`;
 
+export const GROK_MODEL_PICKER: SelectorChain = [{ kind: 'css', value: 'button[aria-haspopup="menu"][aria-label^="Model: " i]' }];
+export const GROK_EXPERT_OPTION: SelectorChain = [{ kind: 'aria', role: 'menuitemcheckbox', name: 'Expert' }];
+export const GROK_EXPERT_SELECTED: SelectorChain = [{ kind: 'css', value: 'button[aria-label="Model: Expert" i][aria-expanded="false"]' }];
+
 export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
   chatgpt: {
     // Success markers verified in tests/fixtures/chatgpt-copy-feedback.json.
     copySuccessSelector: '[data-copy-state="copied"], svg use[href="#lightweight-conversation-check"]',
-    id: 'chatgpt', label: 'ChatGPT', version: 'chatgpt@0.2.4', origin: 'https://chatgpt.com', entryUrl: 'https://chatgpt.com/',
+    id: 'chatgpt', label: 'ChatGPT', version: 'chatgpt@0.2.5', origin: 'https://chatgpt.com', entryUrl: 'https://chatgpt.com/',
     entryPathPatterns: [/^\/$/],
     conversationPathPatterns: [/^\/c\/[^/]+$/, /^\/g\/[^/]+\/c\/[^/]+$/],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
     draftInsertion: 'native-first',
     clarifyingPromptPattern: /^(?:(?:great|thanks|thank you|sure|certainly|absolutely|of course|i can help with that)[^.!?]{0,120}[.!?—,:-]\s*)?(?:before i begin\b|could you (?:please )?(?:clarify|specify)\b)/i,
-    progressResponsePattern: commonProgressResponse,
+    progressResponsePattern: new RegExp(`${commonProgressResponse.source}|^deep research has started working on (?:your|this) request\\b`, 'i'),
     quotaResponsePattern: commonQuotaResponse,
     unavailableResearchMessage: 'ChatGPT did not show Deep research. If Instant is available, switch to it and reopen the + menu.',
     selectors: {
@@ -86,6 +90,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
         { kind: 'aria', role: 'button', name: /^(?:add files and more|choose tools|tools|deep research)$/i },
       ],
       modeOption: [
+        { kind: 'css', value: 'button[data-plugin-impression-id="connector_openai_deep_research"]' },
         { kind: 'aria', role: 'menuitemcheckbox', name: /^deep research\b/i },
         { kind: 'aria', role: 'menuitem', name: /^deep research\b/i },
         { kind: 'aria', role: 'button', name: /^deep research\b/i },
@@ -114,7 +119,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     quotaResponsePattern: commonQuotaResponse,
     selectors: {
       composer: [{ kind: 'css', value: '[contenteditable="true"][role="textbox"]' }, { kind: 'aria', role: 'textbox' }],
-      submitButton: [{ kind: 'aria', role: 'button', name: /send message|send/i }],
+      submitButton: [{ kind: 'testid', value: 'chat-input-send' }, { kind: 'aria', role: 'button', name: /^(?:send message|send)$/i }],
       modeEntry: [
         { kind: 'testid', value: 'chat-input-attach' },
         { kind: 'aria', role: 'button', name: /^(?:add files, connectors, and more|research mode|research|tools)$/i },
@@ -172,13 +177,12 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     },
   },
   grok: {
-    id: 'grok', label: 'Grok', version: 'grok@0.2.4', origin: 'https://grok.com', entryUrl: 'https://grok.com/',
+    id: 'grok', label: 'Grok', version: 'grok@0.2.5', origin: 'https://grok.com', entryUrl: 'https://grok.com/',
     entryPathPatterns: [/^\/$/],
     conversationPathPatterns: [/^\/c\/[^/]+$/],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
     progressResponsePattern: commonProgressResponse,
     quotaResponsePattern: commonQuotaResponse,
-    unavailableResearchMessage: 'Grok did not show a dedicated DeepSearch control. Open the tab to continue manually.',
     selectors: {
       composer: [
         { kind: 'css', value: '[contenteditable="true"][role="textbox"][aria-label="Message Grok" i]' },
@@ -191,6 +195,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
         { kind: 'aria', role: 'menuitem', name: /^(?:deep\s?search|deep research)\b/i },
       ],
       modeConfirmed: [
+        { kind: 'css', value: 'button[aria-label="Model: DeepSearch" i]' },
         { kind: 'css', value: 'button[aria-pressed="true"]:is([aria-label="DeepSearch" i], [aria-label="Deep Search" i], [aria-label="Deep Research" i])' },
         { kind: 'css', value: '[data-state="on"]:is([aria-label="DeepSearch" i], [aria-label="Deep Search" i], [aria-label="Deep Research" i])' },
         { kind: 'css', value: '[data-testid="deepsearch"][aria-pressed="true"], [data-testid="deep-search"][aria-pressed="true"]' },

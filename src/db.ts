@@ -70,6 +70,7 @@ function validProviderRun(value: unknown, provider: ProviderId): value is Provid
     && typeof value.adapterVersion === 'string'
     && optionalString(value.statusDetail)
     && optionalString(value.conversationKey)
+    && (value.chatgptPlanStartAuthorized === undefined || typeof value.chatgptPlanStartAuthorized === 'boolean')
     && optionalString(value.captureId)
     && optionalString(value.artifactRevision)
     && optionalNumber(value.startedAt)

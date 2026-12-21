@@ -11,7 +11,7 @@ function normalized(value: string): string {
     .trim();
 }
 
-function currentText(element: HTMLElement): string {
+export function currentText(element: HTMLElement): string {
   if (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement) return element.value;
   const text = element.innerText || element.textContent || '';
   const mention = trailingResearchMention(element);

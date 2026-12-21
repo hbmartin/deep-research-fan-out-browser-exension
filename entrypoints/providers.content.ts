@@ -1,11 +1,12 @@
 import TurndownService from 'turndown';
-import { ADAPTERS, classifyProviderPage, conversationKeysMatch, normalizeConversationKey, providerFromLocation, type ProviderAdapter, type ProviderPageIdentity, type SelectorChain } from '@/src/adapters';
+import { ADAPTERS, classifyProviderPage, conversationKeysMatch, GROK_EXPERT_OPTION, GROK_EXPERT_SELECTED, GROK_MODEL_PICKER, normalizeConversationKey, providerFromLocation, type ProviderAdapter, type ProviderPageIdentity, type SelectorChain } from '@/src/adapters';
 import { tokenContainment } from '@/src/citations';
+import { isChatGptPlanUrl } from '@/src/chatgpt-plan';
 import { createFinalResponseBaseline, createResponseSnapshot, domCitationCount, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, normalizeActivityText, responseFingerprint, shouldOpenSourceToggle, sourceToggleState, type FinalResponseBaseline, type ResponseSnapshot, type StableResponseCandidate } from '@/src/dom-capture';
 import { ContentMessageError, sendContentMessage } from '@/src/content-messaging';
 import { PROGRESS_TRAILING_DURATION } from '@/src/durations';
-import { draftMatches, hasOtherDraft, injectQuery, submitWithEnter } from '@/src/injection';
-import { collectLaunchSteps, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep, type RecordLaunchStep } from '@/src/launch-trace';
+import { currentText, draftMatches, hasOtherDraft, injectQuery, submitWithEnter } from '@/src/injection';
+import { collectLaunchSteps, grokExpertQuery, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchResearchMode, type LaunchStep, type RecordLaunchStep } from '@/src/launch-trace';
 import type { BackgroundEvent, ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot } from '@/src/messages';
 import { findAll, findElement, findElementMatch } from '@/src/selectors';
 import { captureGrokResearchTrail } from '@/src/sources';
@@ -117,7 +118,7 @@ function applyProviderState(run: ActiveRun, snapshot: ProviderSnapshot): void {
   if (isTerminalProviderStatus(snapshot.status)) stopRun(run);
 }
 
-async function report(status: ProviderRunStatus, detail?: string, submittedAt?: number, reason?: ContentStateReason): Promise<void> {
+async function report(status: ProviderRunStatus, detail?: string, submittedAt?: number, reason?: ContentStateReason, grokExpert?: boolean): Promise<void> {
   if (!active) return;
   const run = active;
   assertCurrent(run);
@@ -129,6 +130,7 @@ async function report(status: ProviderRunStatus, detail?: string, submittedAt?: 
   await run.reporter.report({
     type: 'content:state', runId: run.id, provider: run.adapter.id,
     status, detail, submittedAt: reportSubmittedAt, reason, conversationKey: run.conversationKey,
+    ...(grokExpert ? { grokExpert } : {}),
   });
   if (reason === 'provider_navigation') {
     const page = classifyProviderPage(location.href, run.adapter.id);
@@ -182,7 +184,7 @@ function waitFor<T>(predicate: () => T | null, timeoutMs: number, signal = activ
   });
 }
 
-const MENU_KEY_CODES = { ArrowDown: 40, ArrowRight: 39, ArrowLeft: 37, Escape: 27, Enter: 13 } as const;
+const MENU_KEY_CODES = { ArrowDown: 40, ArrowRight: 39, ArrowLeft: 37, Escape: 27 } as const;
 
 function pressMenuKey(element: HTMLElement, key: keyof typeof MENU_KEY_CODES): void {
   element.focus();
@@ -243,21 +245,30 @@ async function selectChatGptInstant(signal: AbortSignal, record: RecordLaunchSte
   const power = () => findElement([{ kind: 'css', value: powerSelector }]);
   const defaultModel = () => findElement([{ kind: 'aria', role: 'menuitemradio', name: 'Default' }]);
   const instant = () => modelTrigger()?.getAttribute('data-selected-reasoning-effort') === 'none' ? model : null;
+  let picker: Element | null = null;
   try {
     await openMenu(model, power, signal);
-    const modelList = findElement([{ kind: 'css', value: '[role="menuitem"][data-model-picker-view-toggle="true"]' }]);
-    if (!defaultModel() && modelList) {
-      modelList.click();
-      record({ stage: 'modePrerequisite', outcome: 'opened' });
-    }
-    const choice = await waitFor(defaultModel, 1000, signal);
+    const powerControl = await waitFor(power, 1000, signal);
     signal.throwIfAborted();
-    if (!choice) return false;
-    if (choice.getAttribute('aria-checked') !== 'true') {
-      pressMenuKey(choice, 'Enter');
-      const selected = await waitFor(() => defaultModel()?.getAttribute('aria-checked') === 'true' ? choice : null, 1000, signal);
+    picker = powerControl?.closest('[role="menu"]') ?? null;
+    const checkedDefault = () => {
+      const checked = picker?.querySelector('[role="menuitemradio"][aria-checked="true"]');
+      return checked?.textContent?.trim() === 'Default' ? checked : null;
+    };
+    if (!checkedDefault()) {
+      const modelList = findElement([{ kind: 'css', value: '[role="menuitem"][data-model-picker-view-toggle="true"]' }]);
+      if (!defaultModel() && modelList) {
+        modelList.click();
+        record({ stage: 'modePrerequisite', outcome: 'opened' });
+      }
+      const choice = await waitFor(defaultModel, 1000, signal);
+      signal.throwIfAborted();
+      if (!choice) return false;
+      choice.click();
+      const selected = await waitFor(() => checkedDefault() && power(), 1500, signal);
       signal.throwIfAborted();
       if (!selected) return false;
+      record({ stage: 'modePrerequisite', outcome: 'selected' });
     }
     const level = () => power()?.querySelector('[role="slider"]')?.getAttribute('aria-valuenow');
     for (let attempt = 0; attempt < 5 && !instant(); attempt += 1) {
@@ -272,6 +283,7 @@ async function selectChatGptInstant(signal: AbortSignal, record: RecordLaunchSte
     return !!instant();
   } finally {
     if (!signal.aborted && model.getAttribute('aria-expanded') === 'true') pressMenuKey(power() ?? model, 'Escape');
+    await waitFor(() => !picker?.isConnected || !picker.querySelector(powerSelector) ? model : null, 750, signal);
   }
 }
 
@@ -308,13 +320,48 @@ async function confirmResearchMode(
   return false;
 }
 
+type ModeActivation = { mode: LaunchResearchMode } | { error: string };
+
+async function activateGrokModelPicker(signal: AbortSignal, record: RecordLaunchStep): Promise<ModeActivation> {
+  const adapter = ADAPTERS.grok;
+  const picker = await waitFor(() => findElement(GROK_MODEL_PICKER), 1500, signal);
+  signal.throwIfAborted();
+  if (!picker) {
+    record({ stage: 'expertModel', outcome: 'missing' });
+    return { error: 'Grok did not offer DeepSearch or Expert mode.' };
+  }
+  const option = () => findElementMatch(adapter.selectors.modeOption) ?? findElementMatch(GROK_EXPERT_OPTION);
+  const expanded = () => picker.getAttribute('aria-expanded') === 'true' ? picker : null;
+  if (!expanded() && !option()) await openMenu(picker, () => option()?.element ?? expanded(), signal);
+  const choice = await waitFor(option, 1500, signal);
+  signal.throwIfAborted();
+  const deepSearch = findElementMatch(adapter.selectors.modeOption);
+  if (deepSearch && deepSearch.element === choice?.element) {
+    deepSearch.element.click();
+    record({ stage: 'modeOption', outcome: 'selected', selectorIndex: deepSearch.selectorIndex });
+    return await confirmResearchMode(adapter, signal, record, 3000)
+      ? { mode: 'research' } : { error: 'Could not verify Grok DeepSearch.' };
+  }
+
+  if (choice && choice.element.getAttribute('aria-checked') !== 'true') {
+    choice.element.click();
+    record({ stage: 'expertModel', outcome: 'selected' });
+  } else if (expanded()) {
+    pressMenuKey(choice?.element ?? picker, 'Escape');
+  }
+  const selected = await waitFor(() => findElement(GROK_EXPERT_SELECTED), 1500, signal);
+  signal.throwIfAborted();
+  record({ stage: 'expertModel', outcome: selected ? 'confirmed' : 'missing' });
+  return selected ? { mode: 'grok-expert' } : { error: 'Grok did not offer DeepSearch or a selectable Expert mode.' };
+}
+
 async function activateResearchMode(
   adapter: ProviderAdapter, signal: AbortSignal, record: RecordLaunchStep,
-): Promise<string | undefined> {
+): Promise<ModeActivation> {
   const initial = findElementMatch(adapter.selectors.modeConfirmed);
   if (initial) {
     record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: initial.selectorIndex });
-    return;
+    return { mode: 'research' };
   }
   let { entry, choice, selected } = await findResearchControl(adapter, signal, record, 3000);
   if (adapter.id === 'chatgpt' && !choice && !selected && entry) {
@@ -323,32 +370,38 @@ async function activateResearchMode(
     record({ stage: 'modePrerequisite', outcome: instant ? 'confirmed' : 'missing' });
     if (instant) {
       ({ entry, choice, selected } = await findResearchControl(adapter, signal, record, 3000));
+      // A closing model popup can intercept the first press on the composer tools.
+      if (!choice && !selected && entry?.element.getAttribute('aria-expanded') === 'false') {
+        ({ entry, choice, selected } = await findResearchControl(adapter, signal, record, 1500));
+      }
     }
   }
   if (selected) {
     record({ stage: 'modeConfirmed', outcome: 'confirmed', selectorIndex: selected.selectorIndex });
-    return;
+    return { mode: 'research' };
   }
   if (!choice) {
     record({ stage: 'modeOption', outcome: 'missing' });
-    return adapter.unavailableResearchMessage ?? (entry
-      ? 'Could not find the deep research mode option.' : 'Could not find the deep research mode control.');
+    if (adapter.id === 'grok') return activateGrokModelPicker(signal, record);
+    return { error: adapter.unavailableResearchMessage ?? (entry
+      ? 'Could not find the deep research mode option.' : 'Could not find the deep research mode control.') };
   }
   if (choice.element.getAttribute('aria-checked') !== 'true') {
     choice.element.click();
     record({ stage: 'modeOption', outcome: 'selected', selectorIndex: choice.selectorIndex });
   }
   if (!(await confirmResearchMode(adapter, signal, record, adapter.confirmModeInMenu ? 300 : 3000))) {
-    return 'Could not confirm deep research mode. Set it manually and send.';
+    return { error: 'Could not confirm deep research mode. Set it manually and send.' };
   }
+  return { mode: 'research' };
 }
 
 type LaunchPreparation =
-  | { ready: true; composer: HTMLElement; submit?: HTMLElement }
+  | { ready: true; composer: HTMLElement; submit?: HTMLElement; existingDraft: boolean; researchMode: LaunchResearchMode }
   | { ready: false; status: 'manual_required' | 'unauthenticated' | 'quota_exhausted'; detail: string };
 type LaunchMode =
-  | { dryRun: true }
-  | { dryRun: false; reportPhase: (status: 'setting_mode' | 'submitting') => Promise<void> };
+  | { dryRun: true; useExistingDraft?: boolean }
+  | { dryRun: false; reportPhase: (status: 'setting_mode' | 'submitting', grokExpert?: boolean) => Promise<void> };
 
 async function prepareLaunch(
   adapter: ProviderAdapter, query: string, signal: AbortSignal, record: RecordLaunchStep,
@@ -372,13 +425,19 @@ async function prepareLaunch(
   }
   record({ stage: 'composer', outcome: composer ? 'found' : 'missing', selectorIndex: composer?.selectorIndex });
   if (!composer) return { ready: false, status: 'manual_required', detail: 'Page did not become ready after two attempts.' };
+  const existingDraft = mode.dryRun && mode.useExistingDraft ? currentText(composer.element).trim() : '';
+  if (existingDraft) query = existingDraft;
   const checkComposer = (element: HTMLElement): LaunchPreparation | undefined => {
     if (!mode.dryRun) return;
     if (classifyProviderPage(location.href, adapter.id).kind !== 'entry') {
       record({ stage: 'draft', outcome: 'unavailable' });
       return { ready: false, status: 'manual_required', detail: 'The test tab moved away from the new chat.' };
     }
-    if (hasOtherDraft(element, query, adapter.id === 'chatgpt')) {
+    if (existingDraft && !draftMatches(element, query)) {
+      record({ stage: 'draft', outcome: 'changed' });
+      return { ready: false, status: 'manual_required', detail: 'The existing draft changed during setup.' };
+    }
+    if (!existingDraft && hasOtherDraft(element, query, adapter.id === 'chatgpt')) {
       record({ stage: 'draft', outcome: 'draft_present' });
       return { ready: false, status: 'manual_required', detail: 'The test tab already contains a draft. Open the test tab to review it.' };
     }
@@ -391,6 +450,11 @@ async function prepareLaunch(
       record({ stage: 'draft', outcome: 'unavailable' });
       return false;
     }
+    if (existingDraft) {
+      const matched = draftMatches(composer.element, query);
+      record({ stage: 'draft', insertion: 'existing', outcome: matched ? 'matched' : 'changed' });
+      return matched;
+    }
     return injectQuery(composer.element, adapter.composerKind, query,
       (insertion, outcome) => record({ stage: 'draft', outcome, insertion }), adapter.draftInsertion);
   };
@@ -400,43 +464,55 @@ async function prepareLaunch(
   if (adapter.id === 'chatgpt' && !await fillDraft()) return draftError();
   if (!mode.dryRun) await mode.reportPhase('setting_mode');
   signal.throwIfAborted();
-  const modeError = await activateResearchMode(adapter, signal, record);
-  if (!modeError && !mode.dryRun) await mode.reportPhase('submitting');
+  const activation = await activateResearchMode(adapter, signal, record);
+  const grokExpert = 'mode' in activation && activation.mode === 'grok-expert';
+  if ('mode' in activation && !mode.dryRun) await mode.reportPhase('submitting', grokExpert);
   signal.throwIfAborted();
   composer = findElementMatch(selectors.composer);
   const draftBlock = composer && checkComposer(composer.element);
   if (draftBlock) return draftBlock;
+  if (grokExpert) {
+    const expertQuery = grokExpertQuery(query);
+    if (existingDraft && expertQuery !== query) {
+      record({ stage: 'draft', outcome: 'draft_present' });
+      return { ready: false, status: 'manual_required', detail: 'Expert mode verified. Run the sample check to verify the cited-search instruction. The existing draft was preserved.' };
+    }
+    query = expertQuery;
+  }
   const filled = adapter.id === 'chatgpt' ? !!composer && draftMatches(composer.element, query) : await fillDraft();
   signal.throwIfAborted();
-  if (modeError) {
+  if ('error' in activation) {
     const detail = mode.dryRun
-      ? `${modeError} ${filled ? 'Sample draft verified.' : 'Could not verify the sample draft.'}`
-      : filled ? modeError : `${modeError} Check the draft and paste the query if needed.`;
+      ? `${activation.error} ${filled ? `${existingDraft ? 'Existing' : 'Sample'} draft verified.` : 'Could not verify the draft.'}`
+      : filled ? activation.error : `${activation.error} Check the draft and paste the query if needed.`;
     return { ready: false, status: 'manual_required', detail };
   }
   if (!composer || !filled) return draftError();
-  if (adapter.submitStrategy === 'button') await waitFor(() => findElementMatch(selectors.submitButton), 5000, signal);
+  composer.element.focus();
+  if (adapter.submitStrategy === 'button') await waitFor(() => findElementMatch(selectors.submitButton), 12000, signal);
   signal.throwIfAborted();
-  if (!(await confirmResearchMode(adapter, signal, record))) {
-    record({ stage: 'modeConfirmed', outcome: 'cleared' });
-    return { ready: false, status: 'manual_required', detail: 'Deep research mode was cleared during setup. Select it before sending.' };
+  const researchModeReady = grokExpert ? !!findElement(GROK_EXPERT_SELECTED) : await confirmResearchMode(adapter, signal, record);
+  if (grokExpert) record({ stage: 'expertModel', outcome: researchModeReady ? 'confirmed' : 'cleared' });
+  if (!researchModeReady) {
+    if (!grokExpert) record({ stage: 'modeConfirmed', outcome: 'cleared' });
+    return { ready: false, status: 'manual_required', detail: `${grokExpert ? 'Grok Expert' : 'Deep research'} mode changed during setup. Select it before sending.` };
   }
   composer = findElementMatch(selectors.composer);
   if (!composer || !draftMatches(composer.element, query)) {
     record({ stage: 'draft', outcome: composer ? 'changed' : 'unavailable' });
     return { ready: false, status: 'manual_required', detail: 'The draft changed during the research mode check.' };
   }
-  if (adapter.submitStrategy === 'enter') return { ready: true, composer: composer.element };
+  if (adapter.submitStrategy === 'enter') return { ready: true, composer: composer.element, existingDraft: !!existingDraft, researchMode: activation.mode };
   const verifiedSubmit = findElementMatch(selectors.submitButton);
   record({ stage: 'submitButton', outcome: verifiedSubmit ? 'found' : 'missing', selectorIndex: verifiedSubmit?.selectorIndex });
   if (!verifiedSubmit) {
     return { ready: false, status: 'manual_required', detail: mode.dryRun
       ? 'The Send control was unavailable.' : 'The send control was unavailable. Send the pre-filled query manually.' };
   }
-  return { ready: true, composer: composer.element, submit: verifiedSubmit.element };
+  return { ready: true, composer: composer.element, submit: verifiedSubmit.element, existingDraft: !!existingDraft, researchMode: activation.mode };
 }
 
-async function checkLaunch(adapter: ProviderAdapter, invalidated: AbortSignal): Promise<LaunchCheckResult & { steps: LaunchStep[] }> {
+async function checkLaunch(adapter: ProviderAdapter, invalidated: AbortSignal, useExistingDraft?: boolean): Promise<LaunchCheckResult & { steps: LaunchStep[] }> {
   const { steps, record } = collectLaunchSteps();
   const signal = AbortSignal.any([invalidated, AbortSignal.timeout(LAUNCH_CHECK_TIMEOUT_MS)]);
   try {
@@ -444,10 +520,10 @@ async function checkLaunch(adapter: ProviderAdapter, invalidated: AbortSignal): 
       record({ stage: 'result', outcome: 'blocked' });
       return { ready: false, detail: 'The check needs a new provider chat.', steps };
     }
-    const result = await prepareLaunch(adapter, LAUNCH_CHECK_QUERY, signal, record, { dryRun: true });
+    const result = await prepareLaunch(adapter, LAUNCH_CHECK_QUERY, signal, record, { dryRun: true, useExistingDraft });
     record({ stage: 'result', outcome: result.ready ? 'dry_run_ready' : 'blocked' });
     return { ready: result.ready, detail: result.ready
-      ? 'Research mode and the sample draft verified. Stopped before Send.' : result.detail, steps };
+      ? `${result.researchMode === 'grok-expert' ? 'Expert mode and the cited-search draft' : `Research mode and the ${result.existingDraft ? 'existing' : 'sample'} draft`} verified. Stopped before Send.` : result.detail, steps };
   } catch {
     record({ stage: 'result', outcome: signal.aborted ? 'timed_out' : 'failed' });
     return { ready: false, detail: signal.aborted ? 'The provider did not finish setup in time.' : 'The provider check could not finish setup.', steps };
@@ -461,7 +537,7 @@ async function automate(run: ActiveRun, record: RecordLaunchStep): Promise<void>
   if (run.status !== 'setting_mode') await report('awaiting_ready');
   const preparation = await prepareLaunch(adapter, run.submittedQuery, run.abort.signal, record, {
     dryRun: false,
-    async reportPhase(status) { if (run.status !== status) await report(status); },
+    async reportPhase(status, grokExpert) { if (run.status !== status) await report(status, undefined, undefined, undefined, grokExpert); },
   });
   assertCurrent(run);
   if (!preparation.ready) {
@@ -473,18 +549,21 @@ async function automate(run: ActiveRun, record: RecordLaunchStep): Promise<void>
     return;
   }
   const { composer, submit } = preparation;
+  const existingChatGptPlan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : null;
   run.submissionAttempted = true;
   record({ stage: 'result', outcome: 'ready_to_send' });
   if (submit) submit.click();
   else submitWithEnter(composer);
   const submitted = await waitFor(() => {
+    const chatgptPlan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : null;
+    if (chatgptPlan && chatgptPlan !== existingChatGptPlan) return composer;
     const text = composer instanceof HTMLTextAreaElement ? composer.value : composer.textContent ?? '';
     const latestResponse = candidateResponseRoots(adapter).at(-1) ?? null;
     const streaming = findStreamingIndicator(adapter, latestResponse);
     const plan = adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
     const responseStarted = isNewFinalResponse(latestResponse, submissionBaseline);
     return !text.trim() && (isInteractiveProgressIndicator(streaming) || plan || responseStarted) ? composer : null;
-  }, 5000);
+  }, adapter.id === 'chatgpt' ? 15000 : 5000);
   assertCurrent(run);
   beginMonitoring();
   if (!submitted) {
@@ -633,6 +712,11 @@ function isModalBlockedControl(control: HTMLElement, root: HTMLElement): boolean
   const rootObscurers = obscuringAncestors(root);
   return rootObscurers.size > 0
     && Array.from(obscuringAncestors(control)).some((ancestor) => rootObscurers.has(ancestor));
+}
+
+function findChatGptPlanFrame(): HTMLElement | null {
+  return findAll([{ kind: 'css', value: 'iframe[title="Deep research" i]' }])
+    .find((frame) => isChatGptPlanUrl(frame.getAttribute('src') ?? undefined)) ?? null;
 }
 
 function findStreamingIndicator(adapter: ProviderAdapter, root?: HTMLElement | null): HTMLElement | null {
@@ -1233,7 +1317,7 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
   const existingRoots = completedResponseRootsForCandidates(adapter, existingCandidates);
   const latestExistingResponse = existingCandidates.at(-1) ?? null;
   const streaming = findStreamingIndicator(adapter, latestExistingResponse);
-  const plan = adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
+  const plan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
   const setup = isSetupProviderStatus(event.status);
   const resumedSubmissionConfirmed = !setup && event.status === 'submitting'
     && (Boolean(streaming) || Boolean(plan));
@@ -1303,12 +1387,18 @@ export default defineContentScript({
     const listener = async (message: BackgroundEvent) => {
       if (message.type === 'content:ping' && message.provider === provider) return { ok: true };
       if (message.type === 'content:check-launch' && message.provider === provider) {
-        return checkLaunch(ADAPTERS[provider], invalidated.signal);
+        return checkLaunch(ADAPTERS[provider], invalidated.signal, message.useExistingDraft);
+      }
+      if (message.type === 'chatgpt:check-plan-owner' && provider === 'chatgpt') {
+        if (!active || active.id !== message.runId || active.stopped || active.captureSent || !active.submissionAttempted) return false;
+        const page = observeConversation(active);
+        return page.kind === 'conversation' && conversationKeysMatch(active.conversationKey, page.key, provider)
+          && conversationKeysMatch(page.key, message.conversationKey, provider) && !!findChatGptPlanFrame();
       }
       if (message.type === 'content:start' && message.provider === provider) {
-        // Acknowledges attachment, not completion of setup. A worker must never
-        // wait for the same worker's state-report retries to finish.
-        void start(message).catch((error) => console.error('Provider startup could not finish.', error));
+        const attachment = start(message).catch((error) => console.error('Provider startup could not finish.', error));
+        // Releasing the active tab before initial setup completes can hide Send.
+        if (message.awaitLaunch) await attachment;
         return { ok: true };
       }
       if (message.type === 'capture:dom-current' && message.provider === provider) {

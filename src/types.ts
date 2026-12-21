@@ -183,6 +183,7 @@ export interface ProviderRun {
   submittedAt?: number;
   researchTimedOutAt?: number;
   conversationKey?: string;
+  chatgptPlanStartAuthorized?: boolean;
   completedAt?: number;
   captureId?: string;
   /** Revision of the report or failure artifact that should be saved. */

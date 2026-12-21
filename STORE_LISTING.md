@@ -5,6 +5,7 @@
 - `tabs` and `tabGroups`: open, monitor, focus, and group the four research tabs created by an explicit user run.
 - `scripting` (Chrome): restore the bundled provider observer if Chrome discarded its content-script context.
 - Provider host access: engage research mode, insert the query, observe completion, and capture the user’s generated report on the four named services only.
+- ChatGPT plan frame: click Start in the embedded Deep Research plan in a conversation launched by the extension.
 - Gemini redirect host: resolve expiring Gemini citation wrappers to canonical source URLs.
 - `storage` and `unlimitedStorage`: retain settings plus the newest 20 potentially large research runs and their captures. On supported Chromium browsers, local IndexedDB also retains the directory handle explicitly selected by the user.
 - `alarms`: reconcile long-running work after a background context sleeps.
