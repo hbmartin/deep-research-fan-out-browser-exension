@@ -4,7 +4,7 @@ import { reconcileCitations, tokenContainment, tokenSimilarity } from './citatio
 import { isChatGptPlanUrl } from './chatgpt-plan';
 import { db, queueFailure, acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, CaptureJobReviewRequiredError, captureId, captureJobIsEligible, clearCaptureRecovery, commitCaptureJob, deleteJob, discardBlockedCaptureJob, getCapture, getJob, getRedirect, getRun, inspectCaptureJob, inspectCaptureRecovery, isUsableCaptureJobReport, listPausedCaptureJobIds, listRuns, MAX_CAPTURE_ATTEMPTS, nextCaptureJob, normalizeCaptureRecovery, orphanCaptureJob, ORPHAN_JOB_RETENTION_MS, pruneExpiredRedirects, putJob, putRedirect, putRun, scheduleCaptureRecovery, type CaptureJobCursor, type CaptureRecoveryInspection, type CaptureRecoveryNormalization } from './db';
 import { NAVIGATION_DEFERRAL_MS } from './durations';
-import { grokExpertQuery, LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep } from './launch-trace';
+import { grokExpertQuery, LAUNCH_CHECK_TIMEOUT_MS, MAX_LAUNCH_STEPS, MODEL_RESTORE_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep } from './launch-trace';
 import type { ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot, RuntimeErrorCode, RuntimeRequest, RuntimeResponse } from './messages';
 import { createPlatform, handleOffscreenResponse, sendTabEvent, type BrowserPlatform } from './platform';
 import { errorKind, readDiagnostics, trace, traceLaunch } from './diagnostics';
@@ -38,7 +38,9 @@ let reconcileWorkerRunning = false;
 let lastNonRunInteractionAt = 0;
 const knownRunTabIds = new Set<number>();
 const expectedTabActivations = new Map<number, number>();
-const foregroundLaunchTails = new Map<string, Promise<void>>();
+const FOREGROUND_LAUNCH_TIMEOUT_MS = 45_000;
+const PROVIDER_PAGE_TIMEOUT_MS = 8_000;
+const foregroundTails = new Map<string, Promise<void>>();
 const foregroundLaunches = new Set<string>();
 const runMutationTails = new Map<string, Promise<void>>();
 const captureMutationTails = new Map<string, Promise<void>>();
@@ -238,20 +240,24 @@ async function activateTabInternally(tabId: number): Promise<void> {
   await browser.tabs.update(tabId, { active: true });
 }
 
-async function withForegroundLaunch<T>(tabId: number, windowId: number, operation: () => Promise<T>): Promise<T> {
-  return serializeByKey(foregroundLaunchTails, String(windowId), async () => {
-    const [previous] = await browser.tabs.query({ active: true, windowId });
-    if (previous?.id === tabId) return operation();
-    await activateTabInternally(tabId);
-    try {
-      return await operation();
-    } finally {
-      if (previous?.id !== undefined) {
-        const [current] = await browser.tabs.query({ active: true, windowId }).catch(() => []);
-        if (current?.id === tabId) await activateTabInternally(previous.id).catch(() => undefined);
-      }
+/** Launches and focused copies both need the front tab, so they take turns in each window. */
+function withForegroundTurn<T>(windowId: number, operation: () => Promise<T>): Promise<T> {
+  return serializeByKey(foregroundTails, String(windowId), operation);
+}
+
+/** Call only inside a foreground turn. Puts the previous tab back unless the user has since moved on. */
+async function withTabInFront<T>(tabId: number, windowId: number, operation: () => Promise<T>): Promise<T> {
+  const [previous] = await browser.tabs.query({ active: true, windowId });
+  if (previous?.id === tabId) return operation();
+  await activateTabInternally(tabId);
+  try {
+    return await operation();
+  } finally {
+    if (previous?.id !== undefined) {
+      const [current] = await browser.tabs.query({ active: true, windowId }).catch(() => []);
+      if (current?.id === tabId) await activateTabInternally(previous.id).catch(() => undefined);
     }
-  });
+  }
 }
 
 function markExpectedTabActivation(tabId: number, now = Date.now()): number {
@@ -315,22 +321,37 @@ async function injectContentScript(tabId: number, script: 'providers' | 'chatgpt
 }
 
 async function ensureContentReceiver(tabId: number, provider: ProviderId): Promise<void> {
-  try {
-    await sendTabEvent(tabId, { type: 'content:ping', provider });
-  } catch (error) {
-    // A rejected application request is not evidence that the receiver is missing.
-    if (!/receiving end does not exist|could not establish connection|no receiver/i.test(String(error))) throw error;
-    await injectContentScript(tabId, 'providers');
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  const attached = await sendTabEvent(tabId, { type: 'content:ping', provider }).then(
+    (response) => (response as { ok?: unknown } | undefined)?.ok === true,
+    (error: unknown) => {
+      // A rejected application request is not evidence that the receiver is missing.
+      if (!/receiving end does not exist|could not establish connection|no receiver/i.test(String(error))) throw error;
+      return false;
+    },
+  );
+  if (attached) return;
+  await injectContentScript(tabId, 'providers');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+}
+
+/** A new tab can report that `about:blank` finished loading before it reaches the provider. */
+async function waitForProviderPage(tabId: number, provider: ProviderId): Promise<Browser.tabs.Tab> {
+  const deadline = Date.now() + PROVIDER_PAGE_TIMEOUT_MS;
+  for (;;) {
+    const tab = await browser.tabs.get(tabId);
+    const arrived = isProviderUrl(tab.url, provider) || isProviderAuthenticationUrl(tab.url, provider);
+    if ((arrived && tab.status !== 'loading') || Date.now() >= deadline) return tab;
+    await new Promise((resolve) => setTimeout(resolve, 250));
   }
 }
 
-async function startContent(run: Run, provider: ProviderId, resumeOnly = false, awaitLaunch = false): Promise<void> {
+/** Returns whether the provider page accepted the start. */
+async function startContent(run: Run, provider: ProviderId, resumeOnly = false, awaitLaunch = false): Promise<boolean> {
   const providerRun = run.providerRuns[provider];
   if (!providerRun || isTerminalProviderStatus(providerRun.status)
-    || providerRun.captureReviewPending || providerRun.captureRecoveryInProgress) return;
+    || providerRun.captureReviewPending || providerRun.captureRecoveryInProgress) return false;
   const id = captureId(run.id, provider);
-  if (!awaitLaunch && foregroundLaunches.has(id)) return;
+  if (!awaitLaunch && foregroundLaunches.has(id)) return false;
   try {
     const settings = await loadSettings();
     const captureAccepted = Boolean(await getJob(id) || await getCapture(id));
@@ -351,30 +372,45 @@ async function startContent(run: Run, provider: ProviderId, resumeOnly = false, 
       captureAccepted,
     } as const;
     await ensureContentReceiver(providerRun.tabId, provider);
-    await sendTabEvent(providerRun.tabId, event);
+    return (await sendTabEvent(providerRun.tabId, event) as { ok?: unknown } | undefined)?.ok === true;
   } catch {
     // The alarm sweep retries both storage reads and content-script startup.
     if (!resumeOnly && isSetupProviderStatus(providerRun.status)) {
       await traceLaunch(run.id, provider, false, [{ stage: 'attachment', outcome: 'failed' }]);
     }
+    return false;
   }
 }
 
-async function startForegroundProviders(run: Run, providers: ProviderId[]): Promise<void> {
-  // A background editor can retain visible text while its Send control is suspended.
-  for (const provider of providers) {
-    const id = captureId(run.id, provider);
-    try {
+/**
+ * Runs setup with the provider's tab in front, because a background editor can keep visible text while its
+ * Send control is suspended. A provider waits in line only once, and a failed start can be requested again.
+ */
+async function launchInForeground(run: Run, provider: ProviderId): Promise<void> {
+  const id = captureId(run.id, provider);
+  if (foregroundLaunches.has(id)) return;
+  foregroundLaunches.add(id);
+  try {
+    await withForegroundTurn(run.windowId, async () => {
       const current = await getRun(run.id);
       const pending = current?.providerRuns[provider];
-      if (!current || !pending || !isSetupProviderStatus(pending.status)) continue;
-      await withForegroundLaunch(pending.tabId, run.windowId, () => startContent(current, provider, false, true));
-    } catch (error) {
-      trace('request.failure', { runId: run.id, provider }, error);
-    } finally {
-      foregroundLaunches.delete(id);
-    }
+      if (!current || !pending || !isSetupProviderStatus(pending.status)) return;
+      await withTabInFront(pending.tabId, run.windowId, () => withTimeout((async () => {
+        await waitForProviderPage(pending.tabId, provider);
+        await startContent(current, provider, false, true);
+      })(), FOREGROUND_LAUNCH_TIMEOUT_MS, 'Provider setup kept the front tab for too long.'));
+    });
+  } catch (error) {
+    trace('request.failure', { runId: run.id, provider }, error);
+  } finally {
+    foregroundLaunches.delete(id);
   }
+}
+
+/** Setup needs the front tab. Monitoring does not. */
+async function attachProvider(run: Run, provider: ProviderId): Promise<void> {
+  if (isSetupProviderStatus(run.providerRuns[provider]!.status)) void launchInForeground(run, provider);
+  else await startContent(run, provider, true);
 }
 
 async function runLaunchCheck(provider: ProviderId, useExistingDraft: boolean): Promise<LaunchCheckResult & { checkId: string; tabId?: number }> {
@@ -387,12 +423,7 @@ async function runLaunchCheck(provider: ProviderId, useExistingDraft: boolean): 
     const { id: testTabId, windowId } = await browser.tabs.create({ url: ADAPTERS[provider].entryUrl, active: false });
     if (testTabId === undefined || windowId === undefined) throw new Error('Provider tab could not be opened.');
     tabId = testTabId;
-    const deadline = Date.now() + 8_000;
-    let current = await browser.tabs.get(tabId);
-    while (current.status !== 'complete' && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      current = await browser.tabs.get(tabId);
-    }
+    const current = await waitForProviderPage(tabId, provider);
     if (isProviderAuthenticationUrl(current.url, provider)) {
       steps.push({ stage: 'attachment', outcome: 'login_required' });
       result = { ready: false, detail: `Sign in to ${ADAPTERS[provider].label} and run a new check.` };
@@ -402,14 +433,15 @@ async function runLaunchCheck(provider: ProviderId, useExistingDraft: boolean): 
     } else {
       await ensureContentReceiver(tabId, provider);
       steps.push({ stage: 'attachment', outcome: 'found' });
-      const response = await withForegroundLaunch(testTabId, windowId, () => withTimeout(
-        sendTabEvent(testTabId, { type: 'content:check-launch', provider, useExistingDraft }), LAUNCH_CHECK_TIMEOUT_MS + 2_000,
+      const response = await withForegroundTurn(windowId, () => withTabInFront(testTabId, windowId, () => withTimeout(
+        sendTabEvent(testTabId, { type: 'content:check-launch', provider, useExistingDraft }),
+        LAUNCH_CHECK_TIMEOUT_MS + MODEL_RESTORE_TIMEOUT_MS + 2_000,
         'The provider test tab did not finish setup.',
-      )) as (LaunchCheckResult & { steps: unknown }) | undefined;
+      ))) as (LaunchCheckResult & { steps: unknown }) | undefined;
       if (!response || typeof response.ready !== 'boolean' || typeof response.detail !== 'string' || !Array.isArray(response.steps)) {
         throw new Error('The provider did not return a launch result.');
       }
-      steps.push(...response.steps.slice(0, 23));
+      steps.push(...response.steps.slice(-(MAX_LAUNCH_STEPS - 1)));
       result = { ready: response.ready, detail: response.detail };
     }
   } catch {
@@ -418,10 +450,6 @@ async function runLaunchCheck(provider: ProviderId, useExistingDraft: boolean): 
   }
   await traceLaunch(checkId, provider, true, steps);
   return { ...result, checkId: checkId.slice(0, 8), tabId };
-}
-
-function shouldResumeContentOnly(status: ProviderRunStatus): boolean {
-  return !isSetupProviderStatus(status);
 }
 
 async function createRun(queryInput: string, requestedWindowId?: number): Promise<Run> {
@@ -481,14 +509,8 @@ async function createRun(queryInput: string, requestedWindowId?: number): Promis
   } catch {
     for (const providerRun of Object.values(providerRuns)) providerRun.degraded = true;
   }
-  for (const provider of enabled) foregroundLaunches.add(captureId(id, provider));
-  try {
-    await putRun(run);
-  } catch (error) {
-    for (const provider of enabled) foregroundLaunches.delete(captureId(id, provider));
-    throw error;
-  }
-  void startForegroundProviders(run, enabled);
+  await putRun(run);
+  for (const provider of enabled) void launchInForeground(run, provider);
   await broadcastRuns();
   return run;
 }
@@ -822,93 +844,92 @@ async function clipboardCapture(
   job: CaptureJob,
   guard?: CaptureLeaseGuard,
 ): Promise<{ text: string; restored: boolean } | undefined> {
-  return withClipboardLock(async () => {
+  const domMarkdown = job.domMarkdown.trim();
+  const hasVerifiableDom = domMarkdown.length >= 20;
+  const settings = await loadSettings();
+  const attemptCapture = async (allowCopyOnly = false): Promise<{ text: string; restored: boolean }> => {
     if (guard) await guard.assertCurrent();
-    const settings = await loadSettings();
-    const domMarkdown = job.domMarkdown.trim();
-    const hasVerifiableDom = domMarkdown.length >= 20;
-    const attemptCapture = async (allowCopyOnly = false): Promise<{ text: string; restored: boolean }> => {
-      if (guard) await guard.assertCurrent();
-      const original = await platform.readClipboard();
-      const sentinel = `__DRFO_COPY_${crypto.randomUUID()}__`;
-      let primed = false;
-      let observed: string | undefined;
-      let copyConfirmed = false;
-      let providerCopyObserved = false;
-      try {
-        if (guard) await guard.assertCurrent();
-        await platform.writeClipboard(sentinel);
-        primed = true;
-        if (await platform.readClipboard() !== sentinel) throw new Error('Could not verify the clipboard capture sentinel.');
-        if (guard) await guard.assertCurrent();
-        const expiresAt = Date.now() + COPY_REQUEST_VALID_MS;
-        const clickResult = await withTimeout(sendTabEvent(job.tabId, {
-          type: 'capture:copy-now', jobId: job.id, conversationKey: job.conversationKey, expiresAt,
-        }), COPY_REQUEST_TIMEOUT_MS, 'Provider copy request timed out.');
-        copyConfirmed = Boolean(clickResult && typeof clickResult === 'object'
-          && 'copyConfirmed' in clickResult && clickResult.copyConfirmed === true);
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        observed = await platform.readClipboard();
-        const resemblesDomReport = hasVerifiableDom
-          && (tokenSimilarity(observed, domMarkdown) >= 0.45 || tokenContainment(observed, domMarkdown) >= 0.8);
-        providerCopyObserved = copyConfirmed || resemblesDomReport;
-        if (guard) await guard.assertCurrent();
-        const confirmedShortCopy = copyConfirmed && (resemblesDomReport || (allowCopyOnly && !hasVerifiableDom));
-        if (observed === sentinel
-          || !observed.trim()
-          || (observed.trim().length < 40 && !confirmedShortCopy)
-          || (!resemblesDomReport && !(allowCopyOnly && !hasVerifiableDom && copyConfirmed))) {
-          throw new Error('Provider copy did not produce a new report.');
-        }
-        let restored = false;
-        if (settings.restoreClipboard) {
-          const current = await platform.readClipboard();
-          if (current === observed) {
-            await platform.writeClipboard(original);
-            restored = true;
-          }
-        }
-        return { text: observed, restored };
-      } catch (error) {
-        if (primed) {
-          const current = await platform.readClipboard().catch(() => undefined);
-          if (current === sentinel
-            || (settings.restoreClipboard && providerCopyObserved && observed !== undefined && current === observed)) {
-            await platform.writeClipboard(original).catch(() => undefined);
-          }
-        }
-        if (error instanceof CaptureTaskCancelledError) throw error;
-        throw error;
-      }
-    };
-    if (hasVerifiableDom) {
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try { return await attemptCapture(); }
-        catch (error) {
-          if (error instanceof CaptureTaskCancelledError) throw error;
-          await new Promise((resolve) => setTimeout(resolve, 300));
-        }
-      }
-    }
-    if (guard) await guard.assertCurrent();
-    if (job.tabUnavailable || Date.now() - lastNonRunInteractionAt < 5000) return undefined;
-    const [current] = await browser.tabs.query({ active: true, currentWindow: true });
-    let activatedProvider = false;
+    const original = await platform.readClipboard();
+    const sentinel = `__DRFO_COPY_${crypto.randomUUID()}__`;
+    let primed = false;
+    let observed: string | undefined;
+    let copyConfirmed = false;
+    let providerCopyObserved = false;
     try {
       if (guard) await guard.assertCurrent();
-      await activateTabInternally(job.tabId);
-      activatedProvider = true;
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      return await attemptCapture(!hasVerifiableDom);
+      await platform.writeClipboard(sentinel);
+      primed = true;
+      if (await platform.readClipboard() !== sentinel) throw new Error('Could not verify the clipboard capture sentinel.');
+      if (guard) await guard.assertCurrent();
+      const expiresAt = Date.now() + COPY_REQUEST_VALID_MS;
+      const clickResult = await withTimeout(sendTabEvent(job.tabId, {
+        type: 'capture:copy-now', jobId: job.id, conversationKey: job.conversationKey, expiresAt,
+      }), COPY_REQUEST_TIMEOUT_MS, 'Provider copy request timed out.');
+      copyConfirmed = Boolean(clickResult && typeof clickResult === 'object'
+        && 'copyConfirmed' in clickResult && clickResult.copyConfirmed === true);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      observed = await platform.readClipboard();
+      const resemblesDomReport = hasVerifiableDom
+        && (tokenSimilarity(observed, domMarkdown) >= 0.45 || tokenContainment(observed, domMarkdown) >= 0.8);
+      providerCopyObserved = copyConfirmed || resemblesDomReport;
+      if (guard) await guard.assertCurrent();
+      const confirmedShortCopy = copyConfirmed && (resemblesDomReport || (allowCopyOnly && !hasVerifiableDom));
+      if (observed === sentinel
+        || !observed.trim()
+        || (observed.trim().length < 40 && !confirmedShortCopy)
+        || (!resemblesDomReport && !(allowCopyOnly && !hasVerifiableDom && copyConfirmed))) {
+        throw new Error('Provider copy did not produce a new report.');
+      }
+      let restored = false;
+      if (settings.restoreClipboard) {
+        const current = await platform.readClipboard();
+        if (current === observed) {
+          await platform.writeClipboard(original);
+          restored = true;
+        }
+      }
+      return { text: observed, restored };
     } catch (error) {
+      if (primed) {
+        const current = await platform.readClipboard().catch(() => undefined);
+        if (current === sentinel
+          || (settings.restoreClipboard && providerCopyObserved && observed !== undefined && current === observed)) {
+          await platform.writeClipboard(original).catch(() => undefined);
+        }
+      }
       if (error instanceof CaptureTaskCancelledError) throw error;
-      return undefined;
-    } finally {
-      if (activatedProvider && current?.id !== undefined && current.id !== job.tabId) {
-        await activateTabInternally(current.id).catch(() => undefined);
+      throw error;
+    }
+  };
+  const copied = await withClipboardLock(async () => {
+    if (guard) await guard.assertCurrent();
+    for (let attempt = 0; hasVerifiableDom && attempt < 2; attempt += 1) {
+      try { return await attemptCapture(); }
+      catch (error) {
+        if (error instanceof CaptureTaskCancelledError) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 300));
       }
     }
+    if (guard) await guard.assertCurrent();
+    return undefined;
   });
+  const userIsActive = () => Date.now() - lastNonRunInteractionAt < 5000;
+  if (copied || job.tabUnavailable || userIsActive()) return copied;
+  try {
+    const { windowId } = await browser.tabs.get(job.tabId);
+    // Wait for the front tab first. Holding the clipboard meanwhile would block Copy during a launch.
+    return await withForegroundTurn(windowId, () => withClipboardLock(async () => {
+      if (guard) await guard.assertCurrent();
+      if (userIsActive()) return undefined;
+      return withTabInFront(job.tabId, windowId, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        return attemptCapture(!hasVerifiableDom);
+      });
+    }));
+  } catch (error) {
+    if (error instanceof CaptureTaskCancelledError) throw error;
+    return undefined;
+  }
 }
 
 async function persistCaptureJob(
@@ -1799,7 +1820,7 @@ async function reconcileRuns(): Promise<void> {
               currentRun = await restoreDetachedSetupPhase(snapshot.id, providerRun.provider);
             }
             await unblockNavigationDeferredCapture(snapshot.id, providerRun.provider);
-            await startContent(currentRun, providerRun.provider, shouldResumeContentOnly(currentRun.providerRuns[providerRun.provider]!.status));
+            await attachProvider(currentRun, providerRun.provider);
           }
         } catch (error) {
           trace('sweep.failure', { runId: snapshot.id, provider: providerRun.provider }, error);
@@ -2053,7 +2074,7 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
             const restored = original && providerRun.detachedAt !== undefined
               ? await restoreDetachedSetupPhase(run.id, message.provider) : run;
             if (restored !== run) await broadcastRuns();
-            void startContent(restored, message.provider, shouldResumeContentOnly(restored.providerRuns[message.provider]!.status));
+            void attachProvider(restored, message.provider);
           }
         }
         return { ok: true };
@@ -2134,6 +2155,8 @@ export function startCoordinator(): void {
 export const coordinatorTestHooks = {
   clipboardCapture,
   startContent,
+  launchInForeground,
+  waitForProviderPage,
   queueCapture,
   getBrowserSessionId,
   handleRequest,
@@ -2181,6 +2204,8 @@ export const coordinatorTestHooks = {
     saves.reset();
     broadcastTails.clear();
     clipboardMutationTails.clear();
+    foregroundTails.clear();
+    foregroundLaunches.clear();
     captureScanPromise = undefined;
     captureScanRequested = false;
     activeCaptureTasks.clear();

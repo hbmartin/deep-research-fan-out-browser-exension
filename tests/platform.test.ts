@@ -127,3 +127,17 @@ describe('download evidence', () => {
     expect(await createPlatform().downloadState('blob:exact', 42)).toBe('missing');
   });
 });
+
+describe('tab messages', () => {
+  afterEach(() => { vi.resetModules(); vi.unstubAllGlobals(); });
+
+  it('addresses the page itself unless every frame is asked', async () => {
+    const sendMessage = vi.fn(async () => ({ ok: true }));
+    vi.stubGlobal('browser', { tabs: { sendMessage } });
+    const { sendTabEvent } = await import('../src/platform');
+    const event = { type: 'content:ping', provider: 'chatgpt' } as const;
+    await sendTabEvent(4, event);
+    await sendTabEvent(4, event, true);
+    expect(sendMessage.mock.calls).toEqual([[4, event, { frameId: 0 }], [4, event]]);
+  });
+});

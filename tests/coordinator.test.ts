@@ -140,7 +140,8 @@ beforeEach(() => {
   platform.writeClipboard.mockReset().mockResolvedValue(undefined);
   platform.notify.mockReset().mockResolvedValue(undefined);
   platform.setBadge.mockClear();
-  platform.sendTabEvent.mockReset().mockResolvedValue(undefined);
+  platform.sendTabEvent.mockReset().mockImplementation(async (_tabId, event) => (
+    ['content:ping', 'content:start'].includes((event as { type: string }).type) ? { ok: true } : undefined));
   tabsGet.mockReset();
   reportStorage.config = undefined;
   reportStorage.permission = 'granted';
@@ -934,6 +935,7 @@ describe('coordinator run guards', () => {
     gemini.detachedSetupStatus = 'setting_mode';
     const stored = run({ gemini });
     await putRun(stored);
+    tabsGet.mockResolvedValue({ id: 82, url: 'https://gemini.google.com/app' } as Browser.tabs.Tab);
     await coordinatorTestHooks.handleRequest({ type: 'content:hello', provider: 'gemini', url: 'https://gemini.google.com/app' }, {
       tab: { id: 82, url: 'https://gemini.google.com/app' } as Browser.tabs.Tab,
       url: 'https://gemini.google.com/app',
@@ -2430,6 +2432,7 @@ describe('coordinator run guards', () => {
   });
 
   it('accepts copy-only capture after focusing an idle provider when DOM extraction is empty', async () => {
+    tabsGet.mockResolvedValue({ id: 2, windowId: 1 } as Browser.tabs.Tab);
     vi.useFakeTimers();
     const privateText = 'Previously copied private material that should be restored.';
     const report = 'A complete provider report copied after the extension focused its idle tab.';
@@ -2452,6 +2455,7 @@ describe('coordinator run guards', () => {
   });
 
   it('accepts confirmed short copy-only clipboard data and restores the original clipboard', async () => {
+    tabsGet.mockResolvedValue({ id: 2, windowId: 1 } as Browser.tabs.Tab);
     vi.useFakeTimers();
     const original = 'Original clipboard material that should not be mistaken for a report.';
     let clipboard = original;
@@ -2472,6 +2476,7 @@ describe('coordinator run guards', () => {
   });
 
   it('rejects unconfirmed short clipboard data without overwriting the changed clipboard', async () => {
+    tabsGet.mockResolvedValue({ id: 2, windowId: 1 } as Browser.tabs.Tab);
     vi.useFakeTimers();
     const original = 'Original clipboard material that should be restored after a rejected copy.';
     let clipboard = original;
@@ -2576,6 +2581,7 @@ describe('coordinator run guards', () => {
   });
 
   it('accepts a fresh copy-only report identical to the original clipboard', async () => {
+    tabsGet.mockResolvedValue({ id: 2, windowId: 1 } as Browser.tabs.Tab);
     vi.useFakeTimers();
     const original = 'The original clipboard value is long enough to resemble a provider report.';
     let clipboard = original;
@@ -3608,6 +3614,7 @@ describe('coordinator run guards', () => {
   it('retries automation when an opening provider content script says hello', async () => {
     const stored = run({ chatgpt: provider('chatgpt', 923, 'opening') });
     await putRun(stored);
+    tabsGet.mockResolvedValue({ id: 923, url: 'https://chatgpt.com/' } as Browser.tabs.Tab);
     await coordinatorTestHooks.handleRequest(
       { type: 'content:hello', provider: 'chatgpt', url: 'https://chatgpt.com/' },
       { tab: { id: 923 } } as Browser.runtime.MessageSender,
@@ -3967,5 +3974,127 @@ describe('durable acceptance and state recovery regressions', () => {
     await start;
     expect(executeScript).toHaveBeenCalledTimes(1);
     expect(platform.sendTabEvent).toHaveBeenLastCalledWith(1,expect.objectContaining({type:'content:start'}));
+  });
+});
+
+describe('front tab turns', () => {
+  const userTab = 9999;
+  let activeTab: number;
+  let activations: number[];
+
+  beforeEach(() => {
+    activeTab = userTab;
+    activations = [];
+    Object.assign(browser.tabs, {
+      query: vi.fn(async () => [{ id: activeTab }]),
+      update: vi.fn(async (tabId: number) => { activeTab = tabId; activations.push(tabId); }),
+    });
+    tabsGet.mockImplementation(async (id) => ({
+      id, windowId: 1, status: 'complete', url: ADAPTERS[id % 2 ? 'claude' : 'chatgpt'].entryUrl,
+    }) as Browser.tabs.Tab);
+  });
+
+  const started = () => platform.sendTabEvent.mock.calls
+    .filter(([, event]) => (event as { type: string }).type === 'content:start').map(([tabId]) => tabId);
+  const hello = (tabId: number, id: ProviderId) => coordinatorTestHooks.handleRequest(
+    { type: 'content:hello', provider: id, url: ADAPTERS[id].entryUrl }, contentSender(tabId, ADAPTERS[id].entryUrl),
+  );
+
+  it('waits for the provider after a new tab finishes loading about:blank', async () => {
+    vi.useFakeTimers();
+    tabsGet.mockReset()
+      .mockResolvedValueOnce({ id: 700, status: 'complete', url: 'about:blank' } as Browser.tabs.Tab)
+      .mockResolvedValueOnce({ id: 700, status: 'loading', url: 'https://chatgpt.com/' } as Browser.tabs.Tab)
+      .mockResolvedValue({ id: 700, status: 'complete', url: 'https://chatgpt.com/' } as Browser.tabs.Tab);
+    const page = coordinatorTestHooks.waitForProviderPage(700, 'chatgpt');
+    await vi.advanceTimersByTimeAsync(1000);
+    await expect(page).resolves.toMatchObject({ url: 'https://chatgpt.com/', status: 'complete' });
+    expect(tabsGet).toHaveBeenCalledTimes(3);
+  });
+
+  it('brings the tab to the front when setup starts from a page load or a sweep, and retries a failed start', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 702, 'opening') });
+    await putRun(stored);
+    let activeDuringStart: number | undefined;
+    platform.sendTabEvent.mockImplementation(async (_tabId, event) => {
+      if ((event as { type: string }).type === 'content:start') {
+        activeDuringStart = activeTab;
+        if (started().length === 1) throw new Error('The message port closed before a response was received.');
+      }
+      return { ok: true };
+    });
+    await hello(702, 'chatgpt');
+    await vi.waitFor(() => expect(activations).toEqual([702, userTab]));
+    expect(activeDuringStart).toBe(702);
+
+    activeDuringStart = undefined;
+    await coordinatorTestHooks.reconcileRuns();
+    await vi.waitFor(() => expect(started()).toEqual([702, 702]));
+    await vi.waitFor(() => expect(activations).toEqual([702, userTab, 702, userTab]));
+    expect(activeDuringStart).toBe(702);
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+
+  it('moves on when a provider keeps the front tab for too long', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 704, 'opening'), claude: provider('claude', 705, 'opening') });
+    await putRun(stored);
+    platform.sendTabEvent.mockImplementation(async (tabId, event) => (
+      (event as { type: string }).type === 'content:start' && tabId === 704 ? new Promise(() => undefined) : { ok: true }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    void coordinatorTestHooks.launchInForeground(stored, 'chatgpt');
+    const second = coordinatorTestHooks.launchInForeground(stored, 'claude');
+    // A page load while its launch is waiting must not queue the provider twice.
+    void coordinatorTestHooks.launchInForeground(stored, 'claude');
+    await vi.waitFor(() => expect(started()).toEqual([704]));
+    await vi.advanceTimersByTimeAsync(44_000);
+    expect(started()).toEqual([704]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await second;
+    expect(started()).toEqual([704, 705]);
+    expect(activations).toEqual([704, userTab, 705, userTab]);
+    vi.useRealTimers();
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+
+  it('keeps Copy available while a focused copy waits for a launch', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 706, 'opening') });
+    await putRun(stored);
+    let finishLaunch!: (value: unknown) => void;
+    let clipboard = '';
+    platform.readClipboard.mockImplementation(async () => clipboard);
+    platform.writeClipboard.mockImplementation(async (text: string) => { clipboard = text; });
+    platform.sendTabEvent.mockImplementation(async (_tabId, event) => {
+      const { type } = event as { type: string };
+      if (type === 'content:start') return new Promise((resolve) => { finishLaunch = resolve; });
+      if (type !== 'capture:copy-now') return { ok: true };
+      expect(activeTab).toBe(707);
+      clipboard = 'A report that only the provider’s own Copy control can supply.';
+      return { ok: true, copyConfirmed: true };
+    });
+    const launch = coordinatorTestHooks.launchInForeground(stored, 'chatgpt');
+    await vi.waitFor(() => expect(started()).toEqual([706]));
+    const focusedCopy = coordinatorTestHooks.clipboardCapture(platform, {
+      id: 'review:claude', runId: 'review', provider: 'claude', tabId: 707, state: 'queued',
+      createdAt: 1, attempts: 0, domMarkdown: '', domCitations: [],
+    });
+    await vi.waitFor(() => expect(tabsGet).toHaveBeenCalledWith(707));
+    await coordinatorTestHooks.withClipboardLock(async () => undefined);
+    expect(activations).toEqual([706]);
+
+    finishLaunch({ ok: true });
+    await launch;
+    await expect(focusedCopy).resolves.toMatchObject({ text: expect.stringContaining('own Copy control') });
+    expect(activations).toEqual([706, userTab, 707, userTab]);
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+
+  it('injects the provider script when something other than it answers the ping', async () => {
+    const executeScript = vi.fn(async () => undefined);
+    Object.assign(browser, { scripting: { executeScript } });
+    platform.sendTabEvent.mockImplementation(async (_tabId, event) => (
+      (event as { type: string }).type === 'content:ping' ? undefined : { ok: true }));
+    const stored = run({ chatgpt: provider('chatgpt', 708, 'researching') });
+    await expect(coordinatorTestHooks.startContent(stored, 'chatgpt', true)).resolves.toBe(true);
+    expect(executeScript).toHaveBeenCalledWith({ target: { tabId: 708 }, files: ['/content-scripts/providers.js'] });
   });
 });

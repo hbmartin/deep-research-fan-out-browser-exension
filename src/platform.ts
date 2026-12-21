@@ -207,8 +207,9 @@ export function createPlatform(): BrowserPlatform {
   };
 }
 
-export async function sendTabEvent(tabId: number, event: BackgroundEvent): Promise<unknown> {
-  return browser.tabs.sendMessage(tabId, event);
+/** Frames also run a content script, so only the page itself answers unless `allFrames` is set. */
+export async function sendTabEvent(tabId: number, event: BackgroundEvent, allFrames = false): Promise<unknown> {
+  return allFrames ? browser.tabs.sendMessage(tabId, event) : browser.tabs.sendMessage(tabId, event, { frameId: 0 });
 }
 
 export const platformTestHooks = {
