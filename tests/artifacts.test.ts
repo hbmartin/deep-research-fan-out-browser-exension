@@ -78,4 +78,14 @@ describe('Markdown artifacts', () => {
     expect(artifact).not.toContain('https://example.com/outbound');
   });
 
+  it('states how a saved or copied report may be incomplete', () => {
+    const warning = 'Gemini’s source list did not load.';
+    const artifact = buildArtifact(run, providerRun, { ...capture, sourceWarnings: [warning] });
+    expect(artifact).toContain('source_capture_complete: false');
+    expect(artifact).toContain(`source_capture_warnings: ["${warning}"]`);
+    expect(artifact).toContain(`<https://example.com>\n\n> **Source capture warning:** ${warning}`);
+    expect(buildCurrentResponseCopy('Report.', [], [warning])).toBe(`Report.\n\n## References\n\n> **Source capture warning:** ${warning}\n`);
+    expect(buildArtifact(run, providerRun, capture)).not.toContain('source_capture');
+  });
+
 });

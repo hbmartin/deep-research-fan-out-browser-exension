@@ -1,5 +1,5 @@
 import { normalizeUrl } from './citations';
-import { sourceLinkInventory } from './dom-capture';
+import { renderedLines, sourceLinkInventory } from './dom-capture';
 import { isEffectivelyHidden } from './selectors';
 import type {
   CapturedResearchTrail,
@@ -16,17 +16,6 @@ const X_STATUS_URL = /^https:\/\/(?:www\.)?x\.com\/[^/]+\/status\/\d+/i;
 
 function cleanText(value: string | null | undefined): string {
   return (value ?? '').replace(/\s+/g, ' ').trim();
-}
-
-function renderedLines(element: Element): string[] {
-  const rendered = element instanceof HTMLElement ? element.innerText : element.textContent;
-  const lines = (rendered ?? '').split(/\n+/).map(cleanText).filter(Boolean);
-  const leaves = Array.from(element.querySelectorAll<HTMLElement>('div, span, p, a'))
-    .filter((item) => item.children.length === 0)
-    .map((item) => cleanText(item.textContent))
-    .filter(Boolean);
-  const distinctLeaves = leaves.filter((line, index) => line !== leaves[index - 1]);
-  return distinctLeaves.length > lines.length ? distinctLeaves : lines;
 }
 
 function accessibleName(element: Element): string {

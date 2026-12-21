@@ -45,6 +45,10 @@ function optionalNumber(value: unknown): value is number | undefined {
   return value === undefined || finiteNumber(value);
 }
 
+function optionalStrings(value: unknown): value is string[] | undefined {
+  return value === undefined || (Array.isArray(value) && value.every((item) => typeof item === 'string'));
+}
+
 function validSaveReceipt(value: unknown): boolean {
   if (value === undefined) return true;
   if (!record(value)
@@ -114,6 +118,7 @@ function validCaptureJob(value: unknown): value is CaptureJob {
     && optionalNumber(value.orphanedAt)
     && optionalNumber(value.deferredAt)
     && optionalString(value.title)
+    && optionalStrings(value.sourceWarnings)
     && (value.failurePending === undefined || typeof value.failurePending === 'boolean')
     && (value.tabUnavailable === undefined || typeof value.tabUnavailable === 'boolean')
     && (value.deferredForNavigation === undefined || typeof value.deferredForNavigation === 'boolean')
@@ -166,6 +171,10 @@ function normalizeCaptureJobRecord(value: unknown, expectedId?: string): Capture
   }
   if (!optionalString(repaired.title)) {
     delete repaired.title;
+    changed = true;
+  }
+  if (!optionalStrings(repaired.sourceWarnings)) {
+    delete repaired.sourceWarnings;
     changed = true;
   }
   for (const key of ['tabUnavailable', 'deferredForNavigation', 'copyControlObserved', 'failurePending', 'domOnly'] as const) {
@@ -831,8 +840,9 @@ export async function commitCaptureJob(options: {
       && providerRun.artifactRevision === undefined
       && providerRun.saveReceipt !== undefined
       && providerRun.saveReceipt.artifactRevision === undefined;
-    const degraded = capture.captureMethod === 'dom_only'
+    const degraded = (capture.captureMethod === 'dom_only' && !capture.verifiedDom)
       || capture.metadataDegraded === true
+      || Boolean(capture.sourceWarnings?.length)
       || capture.unplacedCitationCount > 0
       || capture.urlsUnresolved > 0
       || capture.researchTrail?.complete === false;

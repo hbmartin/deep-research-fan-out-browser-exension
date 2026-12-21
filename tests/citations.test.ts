@@ -113,6 +113,41 @@ describe('citation reconciliation', () => {
     expect(result.markdown.match(/https:\/\/b\.test\//g)).toHaveLength(1);
   });
 
+  it.each([
+    ['escaped parentheses', 'https://www.thelancet.com/article/S0140-6736(20)30183-5', 'https://www.thelancet.com/article/S0140-6736\\(20\\)30183-5'],
+    ['balanced parentheses', 'https://en.wikipedia.org/wiki/Trial_(law)', 'https://en.wikipedia.org/wiki/Trial_(law)'],
+    ['an escaped pipe', 'https://example.com/a|b', 'https://example.com/a\\|b'],
+    ['a link title', 'https://example.com/titled', 'https://example.com/titled "A (short) title"'],
+  ])('renumbers a citation whose link has %s', (_, url, written) => {
+    const markdown = `Listed last [7](https://first.test/). Claim [3](${written}) stands.`;
+    const result = reconcileCitations(markdown, [
+      { ...citation(url), domOrder: 0 }, { ...citation('https://first.test/'), domOrder: 1 },
+    ], 'markdown_link');
+    expect(result.unplacedCitationCount).toBe(0);
+    expect(result.markdown).toMatch(/Listed last \[2\]\(https:\/\/first\.test\/\)\. Claim \[1\]\(.+\) stands\.$/);
+    expect(result.citations.map((entry) => entry.url)).toEqual([url, 'https://first.test/']);
+  });
+
+  it('keeps an inserted citation outside a link whose URL contains parentheses', () => {
+    const markdown = 'Evidence before [study](https://a.test/x\\(1\\)y) and after.';
+    const result = reconcileCitations(markdown, [citation('https://b.test/', undefined, 'Evidence before study')], 'markdown_link');
+    expect(result.markdown).toContain('[study](https://a.test/x\\(1\\)y)');
+    expect(result.markdown).toContain('[1](https://b.test/)');
+  });
+
+  it('lists panel-only sources without counting them as unplaced citations', () => {
+    const result = reconcileCitations('Report body.', [
+      { ...citation('https://panel.test/'), sourceList: true },
+      { ...citation('https://body.test/'), domOrder: 1 },
+      { ...citation('https://both.test/'), domOrder: 2, sourceList: true },
+      { ...citation('https://both.test/'), domOrder: 3 },
+    ], 'markdown_link');
+    expect(result.unplacedCitationCount).toBe(2);
+    expect(result.citations.map((entry) => [entry.url, entry.placement])).toEqual([
+      ['https://body.test/', 'unplaced'], ['https://both.test/', 'unplaced'], ['https://panel.test/', 'listed'],
+    ]);
+  });
+
   it('uses a conservative token similarity score', () => {
     expect(tokenSimilarity('alpha beta gamma', 'alpha beta gamma')).toBe(1);
     expect(tokenSimilarity('alpha beta', 'unrelated terms')).toBe(0);

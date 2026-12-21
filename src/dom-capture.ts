@@ -45,14 +45,35 @@ export function domCitationInventory(root: HTMLElement, adapter: ProviderAdapter
   });
 }
 
+export function renderedLines(element: Element): string[] {
+  const rendered = element instanceof HTMLElement ? element.innerText : element.textContent;
+  const lines = (rendered ?? '').split(/\n+/).map(normalizeVisibleText).filter(Boolean);
+  const leaves = Array.from(element.querySelectorAll<HTMLElement>('div, span, p, a'))
+    .filter((item) => item.children.length === 0)
+    .map((item) => normalizeVisibleText(item.textContent ?? ''))
+    .filter(Boolean);
+  const distinctLeaves = leaves.filter((line, index) => line !== leaves[index - 1]);
+  return distinctLeaves.length > lines.length ? distinctLeaves : lines;
+}
+
+/** Cards put the title, site and snippet in one link. Only the title belongs in a reference. */
+export function sourceLinkTitle(anchor: HTMLAnchorElement): string | undefined {
+  const site = (value: string) => value.toLowerCase().replace(/^www\./, '');
+  const label = normalizeVisibleText(anchor.querySelector('[data-test-id="title"], [data-testid="title"]')?.textContent
+    || anchor.getAttribute('aria-label') || '');
+  if (label) return label;
+  const lines = renderedLines(anchor);
+  return lines.find((line) => site(line) !== site(anchor.hostname)) ?? lines[0];
+}
+
 export function sourceLinkInventory(root: HTMLElement, selector = 'a[href^="http"]'): DomCitation[] {
   return Array.from(root.querySelectorAll<HTMLAnchorElement>(selector)).filter((anchor) => (
     /^https?:\/\//i.test(anchor.href) && !isEffectivelyHidden(anchor, { extractionRoot: root })
   )).map((anchor, domOrder) => ({
     url: anchor.href,
-    title: normalizeVisibleText(anchor.querySelector('[data-test-id="title"], [data-testid="title"]')?.textContent
-      || anchor.getAttribute('aria-label') || anchor.innerText || anchor.textContent || '') || undefined,
+    title: sourceLinkTitle(anchor),
     domOrder,
+    sourceList: true as const,
     contextBefore: '',
     contextAfter: '',
   }));
@@ -187,19 +208,44 @@ export function createResponseSnapshot(root: HTMLElement): ResponseSnapshot {
   return snapshot;
 }
 
+/** Markdown has no merged cells. Keep each value in its own column and leave the cells it spans empty. */
+function tableGrid(table: HTMLTableElement, render: (cell: HTMLElement) => string): string[][] {
+  const span = (cell: HTMLElement, name: 'rowspan' | 'colspan') => Number.parseInt(cell.getAttribute(name) ?? '1', 10);
+  const rows = Array.from(table.rows);
+  const grid: string[][] = rows.map(() => []);
+  rows.forEach((row, rowIndex) => {
+    const sectionEnd = rows.findLastIndex((other) => other.parentElement === row.parentElement);
+    let column = 0;
+    for (const cell of Array.from(row.cells)) {
+      while (grid[rowIndex]![column] !== undefined) column += 1;
+      const columns = Math.min(1000, Math.max(1, span(cell, 'colspan') || 1));
+      const height = span(cell, 'rowspan');
+      // A rowspan of zero reaches the end of its table section.
+      const lastRow = height === 0 ? sectionEnd : Math.min(sectionEnd, rowIndex + Math.max(1, height || 1) - 1);
+      for (let y = rowIndex; y <= lastRow; y += 1) {
+        for (let x = column; x < column + columns; x += 1) grid[y]![x] ??= '';
+      }
+      grid[rowIndex]![column] = render(cell);
+      column += columns;
+    }
+  });
+  return grid;
+}
+
 export function contentToMarkdown(content: HTMLElement): string {
   const turndown = new TurndownService({ headingStyle: 'atx', bulletListMarker: '-', codeBlockStyle: 'fenced' });
   turndown.addRule('markdownTable', {
     filter: 'table',
     replacement: (_, node) => {
       const table = node as HTMLTableElement;
-      const rows = Array.from(table.rows, (row) => Array.from(row.cells, (cell) => (
-        turndown.turndown(cell.innerHTML).replace(/\s*\n\s*/g, ' ').replace(/\|/g, '\\|')
-      )));
+      const inline = (element: HTMLElement) => turndown.turndown(element.innerHTML).replace(/\s*\n\s*/g, ' ');
+      const caption = Array.from(table.children).find((child) => child.tagName === 'CAPTION') as HTMLElement | undefined;
+      const title = caption ? `\n\n${inline(caption)}` : '';
+      const rows = tableGrid(table, (cell) => inline(cell).replace(/\|/g, '\\|'));
       const columns = Math.max(0, ...rows.map((row) => row.length));
-      if (!columns) return '';
+      if (!columns) return title;
       rows.splice(1, 0, Array.from({ length: columns }, () => '---'));
-      return `\n\n${rows.map((row) => `| ${Array.from({ length: columns }, (_, index) => row[index] ?? '').join(' | ')} |`).join('\n')}\n\n`;
+      return `${title}\n\n${rows.map((row) => `| ${Array.from({ length: columns }, (_, index) => row[index] ?? '').join(' | ')} |`).join('\n')}\n\n`;
     },
   });
   turndown.addRule('removeUnsafe', { filter: ['form', 'input', 'textarea'], replacement: () => '' });

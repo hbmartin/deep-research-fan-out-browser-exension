@@ -89,7 +89,8 @@ export interface Citation {
   url: string;
   originalUrl?: string;
   title?: string;
-  placement: 'inline' | 'unplaced';
+  /** `listed` sources came only from a provider's source panel, not the report body. */
+  placement: 'inline' | 'unplaced' | 'listed';
   confidence?: number;
 }
 
@@ -99,6 +100,8 @@ export interface DomCitation {
   title?: string;
   markerText?: string;
   domOrder: number;
+  /** Read from a provider's source panel, so no position in the report is expected. */
+  sourceList?: true;
   contextBefore: string;
   contextAfter: string;
 }
@@ -168,6 +171,10 @@ export interface Capture {
   urlsUnresolved: number;
   /** Citation or research-trail metadata could not be normalized. */
   metadataDegraded?: boolean;
+  /** The report was read from the provider's own report view, so no copy was attempted. */
+  verifiedDom?: boolean;
+  /** Ways the saved report or its sources may be incomplete. */
+  sourceWarnings?: string[];
   title?: string;
   researchTrail?: ResearchTrail;
 }
@@ -251,6 +258,7 @@ export interface CaptureJob {
   copyControlObserved?: boolean;
   /** The verified report body is separate from the conversation copy button. */
   domOnly?: boolean;
+  sourceWarnings?: string[];
   researchTrail?: CapturedResearchTrail;
   title?: string;
 }

@@ -47,9 +47,12 @@ function frontMatter(run: Run, providerRun: ProviderRun, capture?: Capture, opti
       expected_source_results: capture.researchTrail.expectedResultCount,
       captured_source_results: capture.researchTrail.capturedResultCount,
       unique_source_count: capture.researchTrail.sources.length,
-      source_capture_complete: capture.researchTrail.complete,
-      source_capture_warnings: capture.researchTrail.warnings,
+      source_capture_complete: capture.researchTrail.complete && !capture.sourceWarnings?.length,
+      source_capture_warnings: [...(capture.sourceWarnings ?? []), ...capture.researchTrail.warnings],
       source_snippets_included: options.includeSourceSnippets ?? true,
+    } : capture?.sourceWarnings?.length ? {
+      source_capture_complete: false,
+      source_capture_warnings: capture.sourceWarnings,
     } : {}),
   };
   return `---\n${Object.entries(values).map(([key, value]) => `${key}: ${yaml(value)}`).join('\n')}\n---`;
@@ -66,12 +69,14 @@ function inlineCode(value: string): string {
   return `${fence} ${clean} ${fence}`;
 }
 
+function sourceWarning(warnings: readonly string[] = []): string {
+  return warnings.length ? `> **Source capture warning:** ${warnings.map(markdownText).join(' ')}` : '';
+}
+
 function researchTrailMarkdown(capture: Capture, options: ArtifactOptions): string {
   const trail = capture.researchTrail;
   if (!trail) return '';
-  const warnings = trail.warnings.length
-    ? `\n> **Source capture warning:** ${trail.warnings.map(markdownText).join(' ')}\n`
-    : '';
+  const warnings = trail.warnings.length ? `\n${sourceWarning(trail.warnings)}\n` : '';
   const searches = trail.searches.length
     ? trail.searches.map((search) => {
       const label = search.kind === 'web' ? 'Web' : 'X';
@@ -103,9 +108,9 @@ export function formatReferences(citations: readonly Citation[]): string {
   return citations.map((citation) => `${citation.index}. ${citation.title ? `${markdownText(citation.title)} — ` : ''}<${citation.url}>${citation.placement === 'unplaced' ? ' <!-- unplaced -->' : ''}`).join('\n');
 }
 
-export function buildCurrentResponseCopy(markdown: string, citations: readonly Citation[]): string {
+export function buildCurrentResponseCopy(markdown: string, citations: readonly Citation[], warnings?: readonly string[]): string {
   const body = markdown.trim();
-  const references = formatReferences(citations);
+  const references = [formatReferences(citations), sourceWarning(warnings)].filter(Boolean).join('\n\n');
   return `${body}${references ? `\n\n## References\n\n${references}` : ''}\n`;
 }
 
@@ -115,9 +120,8 @@ export function buildArtifact(run: Run, providerRun: ProviderRun, capture?: Capt
     return `${header}\n\n# ${ADAPTERS[providerRun.provider].label} report unavailable\n\n${providerRun.statusDetail || `Provider ended with status: ${providerRun.status}.`}\n`;
   }
   const title = capture.title?.trim() || run.query;
-  const references = capture.citations.length
-    ? formatReferences(capture.citations)
-    : '_No citations captured._';
+  const references = [capture.citations.length ? formatReferences(capture.citations) : '_No citations captured._',
+    sourceWarning(capture.sourceWarnings)].filter(Boolean).join('\n\n');
   const researchTrail = researchTrailMarkdown(capture, options);
   return `${header}\n\n# ${title}\n\n${capture.normalizedMarkdown.trim()}\n\n## References\n\n${references}${researchTrail}\n`;
 }

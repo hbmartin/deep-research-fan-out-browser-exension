@@ -9,6 +9,7 @@ export interface CurrentResponseSnapshot {
   conversationKey?: string;
   domMarkdown: string;
   domCitations: DomCitation[];
+  sourceWarnings?: string[];
   reportFrameUrl?: string;
 }
 
@@ -43,10 +44,10 @@ export type RuntimeRequest =
   | { type: 'content:hello'; provider: ProviderId; url: string }
   | { type: 'chatgpt:check-plan-start' }
   | { type: 'chatgpt:check-plan-report' }
-  | { type: 'chatgpt:completed-plan-report'; title: string; domMarkdown: string; domCitations: DomCitation[] }
+  | { type: 'chatgpt:completed-plan-report'; title: string; domMarkdown: string; domCitations: DomCitation[]; sourceWarnings?: string[] }
   | { type: 'content:launch-trace'; runId: RunId; provider: ProviderId; steps: LaunchStep[] }
   | { type: 'content:state'; runId: RunId; provider: ProviderId; status: ProviderRunStatus; detail?: string; submittedAt?: number; reason?: ContentStateReason; conversationKey?: string; grokExpert?: boolean }
-  | { type: 'content:capture'; runId: RunId; provider: ProviderId; conversationKey?: string; domMarkdown: string; domCitations: DomCitation[]; researchTrail?: CapturedResearchTrail; title?: string; copyControlObserved?: boolean; domOnly?: boolean }
+  | { type: 'content:capture'; runId: RunId; provider: ProviderId; conversationKey?: string; domMarkdown: string; domCitations: DomCitation[]; researchTrail?: CapturedResearchTrail; title?: string; copyControlObserved?: boolean; domOnly?: boolean; sourceWarnings?: string[] }
   | { type: 'capture:clipboard-read'; requestId: string }
   | { type: 'capture:clipboard-write'; requestId: string; text: string }
   | { type: 'download:blob-create'; requestId: string; text: string }

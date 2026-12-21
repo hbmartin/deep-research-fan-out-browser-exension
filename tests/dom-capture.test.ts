@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ADAPTERS } from '../src/adapters';
-import { createFinalResponseBaseline, createResponseSnapshot, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, responseFingerprint, shouldOpenSourceToggle, sourceToggleState } from '../src/dom-capture';
+import { contentToMarkdown, createFinalResponseBaseline, createResponseSnapshot, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, responseFingerprint, shouldOpenSourceToggle, sourceLinkInventory, sourceToggleState } from '../src/dom-capture';
 import { findElement } from '../src/selectors';
 
 function visible(element: HTMLElement): HTMLElement {
@@ -260,5 +260,42 @@ describe('provider DOM capture', () => {
     const short = evaluateStableResponse(response, true, undefined, 70_000, 1000);
     expect(short.ready).toBe(false);
     expect(evaluateStableResponse(response, true, short.candidate, 71_000, 1000).ready).toBe(true);
+  });
+});
+
+describe('report Markdown', () => {
+  function markdown(html: string): string {
+    const root = document.createElement('div');
+    root.innerHTML = html;
+    return contentToMarkdown(root);
+  }
+
+  it('keeps values in their own columns when cells are merged', () => {
+    expect(markdown(`<table>
+      <thead><tr><th rowspan="2">Drug</th><th colspan="2">Outcome</th></tr><tr><th>Dose</th><th>Result</th></tr></thead>
+      <tbody><tr><td rowspan="0">A</td><td>5mg</td><td>Good</td></tr><tr><td>10mg</td><td>Bad</td></tr></tbody>
+    </table>`)).toBe([
+      '| Drug | Outcome |  |', '| --- | --- | --- |', '|  | Dose | Result |', '| A | 5mg | Good |', '|  | 10mg | Bad |',
+    ].join('\n'));
+  });
+
+  it('puts a table caption above its table', () => {
+    const root = document.createElement('div');
+    root.innerHTML = '<table><caption>Table 1. </caption><tr><th>Study</th></tr><tr><td>A|B</td></tr></table>';
+    // happy-dom's parser moves inline markup out of a caption.
+    root.querySelector('caption')!.append(Object.assign(document.createElement('em'), { textContent: 'Outcomes' }));
+    expect(contentToMarkdown(root))
+      .toBe('Table 1. _Outcomes_\n\n| Study |\n| --- |\n| A\\|B |');
+  });
+
+  it('titles a source card by its first line, without its site or snippet', () => {
+    const panel = visible(document.createElement('div'));
+    panel.innerHTML = `
+      <a href="https://www.example.com/study"><span>example.com</span><div>Web source 1</div><p>Snippet for web source 1</p></a>
+      <a href="https://example.com/labelled" aria-label="Labelled source"><span>Other text</span></a>`;
+    document.body.replaceChildren(panel);
+    expect(sourceLinkInventory(panel).map(({ title, sourceList }) => ({ title, sourceList }))).toEqual([
+      { title: 'Web source 1', sourceList: true }, { title: 'Labelled source', sourceList: true },
+    ]);
   });
 });
