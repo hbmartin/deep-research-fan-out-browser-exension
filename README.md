@@ -29,6 +29,8 @@ After a restart, the extension resumes queued work and checks each started downl
 
 Open **Local diagnostics** below the run history. Match the eight-character run ID to the provider and attempt ID. **Refresh** loads queue counts, pending file ages and recent events, newest first. **Copy diagnostics** copies the snapshot as JSON for inspection. **Clear log** removes the events and leaves queued work and reports intact.
 
+For a launch problem, choose a provider and select **Test provider setup**. The check opens a fresh tab, selects research mode when available, and verifies a built-in sample in the composer. It stops before Send. Use the check ID to find its trace, or select **Open test tab** to inspect the provider. Launch traces show the adapter version, matched selectors, draft insertion outcomes and the stage that blocked submission.
+
 | Events | What to check |
 | --- | --- |
 | `capture.claim` followed by `capture.retry` or `capture.pause` | Check the attempt number and error class. A paused report can be retried from history. |
@@ -54,6 +56,8 @@ pnpm zip
 ```
 
 Load `.output/chrome-mv3` as an unpacked Chrome extension. WXT launches a temporary Firefox profile for `pnpm dev:firefox`; production Firefox packages must be signed by AMO.
+
+Run `pnpm exec playwright install chromium` and `pnpm test:browser` to verify the Chromium ZIP. The tests use a temporary browser profile and local HTTPS fixtures for provider launch, missing controls, and draft insertion. They do not use provider accounts.
 
 ## Architecture
 

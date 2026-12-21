@@ -493,6 +493,34 @@ it('bounds local diagnostics and excludes payloads, private paths and exception 
   expect(await (await db()).get('saves', save.id)).toEqual(save);
 });
 
+it('stores launch trace steps only from their provider tab and reconstructs selector metadata', async () => {
+  const { run } = fixture(1, 'gemini', 0);
+  await putRun(run);
+  const secret = 'private prompt and https://example.test/session';
+  const message = {
+    type: 'content:launch-trace', runId: run.id, provider: 'gemini',
+    steps: [
+      { stage: 'modeSubmenu', outcome: 'opened', selectorIndex: 0, elapsedMs: 12, selector: secret },
+      { stage: 'draft', outcome: 'changed', insertion: 'paste', text: secret },
+      { stage: 'draft', outcome: 'changed', selectorIndex: 1000, elapsedMs: Infinity, checkId: secret },
+    ],
+  } as const;
+  const request = { ...message, steps: [...message.steps] };
+  const sender = { tab: { id: run.providerRuns.gemini!.tabId }, url: 'https://gemini.google.com/app', frameId: 0 } as Parameters<typeof hooks.handleRequest>[1];
+  expect(await hooks.handleRequest(request, { ...sender, frameId: 1 })).toMatchObject({ ok: false });
+  expect(await hooks.handleRequest(request, { ...sender, url: 'https://example.test/' })).toMatchObject({ ok: false });
+  expect((await readDiagnostics()).events.filter((event) => event.launch)).toHaveLength(0);
+  expect(await hooks.handleRequest(request, sender)).toEqual({ ok: true });
+  const events = (await readDiagnostics()).events.filter((event) => event.launch);
+  expect(events).toMatchObject([
+    { runId: run.id.slice(0, 8), launch: { stage: 'modeSubmenu', selector: expect.stringMatching(/more tools/i), elapsedMs: 12 } },
+    { launch: { stage: 'draft', insertion: 'paste', outcome: 'changed' } },
+    { launch: { stage: 'draft', outcome: 'changed', elapsedMs: undefined, selectorIndex: undefined } },
+  ]);
+  expect(JSON.stringify(events)).not.toContain(secret);
+  expect(JSON.stringify(events)).not.toContain(run.id);
+});
+
 /** Only `Date.now` moves, so fake-indexeddb keeps its real timers. */
 function controlClock() {
   let now = Date.now();

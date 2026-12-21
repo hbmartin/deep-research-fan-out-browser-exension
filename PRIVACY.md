@@ -14,7 +14,7 @@ Queries are sent only by entering them into the user’s authenticated sessions 
 
 ## Local diagnostics
 
-The extension keeps the latest 200 processing events in local IndexedDB. Events include timestamps, provider names, shortened run and attempt IDs, processing stages, duration, destination type and error categories. The diagnostic view also shows the extension and database versions, queue counts and pending save ages. Diagnostics exclude queries, report text, clipboard contents, file paths, URLs and raw exception messages. No diagnostics are sent automatically. You can inspect, copy or clear the log in the side panel.
+The extension keeps the latest 200 processing events in local IndexedDB. Events include timestamps, provider names, shortened run, check and attempt IDs, processing stages, duration, destination type and error categories. Launch events also include adapter versions, selector definitions from the extension and draft verification outcomes. The diagnostic view shows the extension and database versions, browser engine, queue counts and pending save ages. Diagnostics exclude queries, report text, clipboard contents, page markup, file paths, URLs and raw exception messages. No diagnostics are sent automatically. You can inspect, copy or clear the log in the side panel. A provider setup check stages a built-in sample in a new tab and stops before submission.
 
 ## Clipboard and report files
 
