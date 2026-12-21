@@ -84,7 +84,7 @@ if (scenario === 'duplicated-sample' && provider === 'chatgpt') {
   editor.innerText = sample + sample;
 }
 if (provider === 'grok') setTimeout(() => editor.setAttribute('contenteditable', 'true'), 250);
-if (provider === 'grok' && scenario === 'supported') {
+if (provider === 'grok' && ['supported', 'completed-reports'].includes(scenario)) {
   el('model').insertAdjacentHTML('afterend', '<button id="deep" aria-label="DeepSearch" aria-pressed="false">DeepSearch</button>');
   el('deep').addEventListener('click', chooseResearch);
 }
@@ -155,6 +155,33 @@ el('send').addEventListener('click', () => {
   if (provider === 'chatgpt' && scenario === 'plan-start') {
     history.pushState(null, '', '/c/fan-out-plan');
     addChatGptPlan();
+  } else if (provider === 'claude' && scenario === 'completed-reports') {
+    history.pushState(null, '', '/chat/claude-final-report');
+    el('research').innerHTML = `<div data-testid="assistant-message" data-is-streaming="false">
+      <button data-cds="CardLink" aria-label="Topic: Research complete, 40 sources. Open research panel.">Research complete</button>
+      <p>Claude’s brief conversation summary.</p>
+      <span role="button" data-testid="artifact-card-open" aria-label="View Claude’s full report">Claude’s full report</span>
+      <div data-testid="message-actions" role="toolbar"><button data-testid="action-bar-copy" aria-label="Copy">Copy</button></div>
+    </div>`;
+    document.querySelector('[data-testid="artifact-card-open"]').addEventListener('click', () => {
+      el('research').insertAdjacentHTML('beforeend', `<div role="region" aria-label="Artifact panel: Claude’s full report">
+        <div role="group" aria-label="Claude’s full report"><div class="standard-markdown"><h1>Claude’s full report</h1>
+        <p>The artifact expands on the research findings and provides a source with the complete methodology.</p>
+        <a href="https://example.com/claude-evidence">Claude evidence</a></div></div>
+      </div>`);
+    }, { once: true });
+  } else if (provider === 'grok' && scenario === 'completed-reports') {
+    history.pushState(null, '', '/c/grok-final-report');
+    el('research').innerHTML = `<div role="log" data-testid="chat-transcript-scroller" aria-busy="false">
+      <span>Thinking</span>
+      <div id="response-grok-report"><div data-testid="assistant-message" role="article">
+        <h1>Grok’s finished report</h1><p>This response compares the observations and traces them back to the cited research.</p>
+        <a href="https://example.com/grok-evidence">Grok evidence</a></div>
+        <div data-testid="response-footer-actions"><div role="toolbar" aria-label="Response actions">
+          <button aria-label="Copy response">Copy response</button>
+        </div></div>
+      </div>
+    </div>`;
   } else {
     el('research').insertAdjacentHTML('beforeend', '<button data-testid="stop-button" aria-label="Stop response">Stop</button>');
   }

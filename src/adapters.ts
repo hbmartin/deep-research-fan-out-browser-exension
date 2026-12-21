@@ -65,6 +65,9 @@ const streamingSuffix = String.raw`(?:\s*(?:…|\.{1,3})|\s+(?:[·•—-]\s*)?(
 export const GROK_MODEL_PICKER: SelectorChain = [{ kind: 'css', value: 'button[aria-haspopup="menu"][aria-label^="Model: " i]' }];
 export const GROK_EXPERT_OPTION: SelectorChain = [{ kind: 'aria', role: 'menuitemcheckbox', name: 'Expert' }];
 export const GROK_EXPERT_SELECTED: SelectorChain = [{ kind: 'css', value: 'button[aria-label="Model: Expert" i][aria-expanded="false"]' }];
+export const GROK_STOP_CONTROL: SelectorChain = [
+  { kind: 'aria', role: 'button', name: /^stop(?: generating| response| research(?:ing)?| streaming)?$/i },
+];
 
 export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
   chatgpt: {
@@ -111,7 +114,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     },
   },
   claude: {
-    id: 'claude', label: 'Claude', version: 'claude@0.1.4', origin: 'https://claude.ai', entryUrl: 'https://claude.ai/new',
+    id: 'claude', label: 'Claude', version: 'claude@0.1.5', origin: 'https://claude.ai', entryUrl: 'https://claude.ai/new',
     entryPathPatterns: [/^\/new$/],
     conversationPathPatterns: [/^\/chat\/[^/]+$/],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
@@ -130,9 +133,9 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
         { kind: 'aria', role: 'menuitem', name: /^research$/i },
       ],
       modeConfirmed: [{ kind: 'css', value: 'button[aria-pressed="true"][aria-label*="research" i]' }, { kind: 'css', value: '[data-state="on"][aria-label*="research" i]' }, { kind: 'css', value: '[data-testid*="research"][aria-pressed="true"]' }],
-      streamingIndicator: [{ kind: 'aria', role: 'button', name: /stop response|stop/i }],
+      streamingIndicator: [{ kind: 'aria', role: 'button', name: /^stop(?: response| research| generating)?$/i }],
       finalMessageRoot: [{ kind: 'css', value: '[data-is-streaming="false"]', pick: 'last' }, { kind: 'css', value: 'div[data-testid="assistant-message"]', pick: 'last' }],
-      copyButton: commonCopyButton,
+      copyButton: [{ kind: 'css', value: '[data-testid="message-actions"] button[data-testid="action-bar-copy"]' }, ...commonCopyButton],
       citationAnchors: [{ kind: 'css', value: 'a[href^="http"]' }],
       loginWall: commonLogin,
       quotaNotice: [{ kind: 'text', value: commonQuotaResponse }],
@@ -177,7 +180,7 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
     },
   },
   grok: {
-    id: 'grok', label: 'Grok', version: 'grok@0.2.5', origin: 'https://grok.com', entryUrl: 'https://grok.com/',
+    id: 'grok', label: 'Grok', version: 'grok@0.2.6', origin: 'https://grok.com', entryUrl: 'https://grok.com/',
     entryPathPatterns: [/^\/$/],
     conversationPathPatterns: [/^\/c\/[^/]+$/],
     composerKind: 'contenteditable', submitStrategy: 'button', citationMarkerStyle: 'markdown_link', urlResolution: 'none',
@@ -200,11 +203,14 @@ export const ADAPTERS: Record<ProviderId, ProviderAdapter> = {
         { kind: 'css', value: '[data-state="on"]:is([aria-label="DeepSearch" i], [aria-label="Deep Search" i], [aria-label="Deep Research" i])' },
         { kind: 'css', value: '[data-testid="deepsearch"][aria-pressed="true"], [data-testid="deep-search"][aria-pressed="true"]' },
       ],
-      streamingIndicator: [{ kind: 'aria', role: 'button', name: /stop/i }, { kind: 'text', value: new RegExp(`^(?:searching|thinking|researching)${streamingSuffix}$`, 'i') }],
+      streamingIndicator: [...GROK_STOP_CONTROL, { kind: 'text', value: new RegExp(`^(?:searching|thinking|researching)${streamingSuffix}$`, 'i') }],
       finalMessageRoot: [{ kind: 'css', value: '[data-testid="assistant-message"]', pick: 'last' }, { kind: 'css', value: 'article', pick: 'last' }],
       copyButton: [{ kind: 'aria', role: 'button', name: /^copy response$/i, pick: 'last' }],
       citationAnchors: [{ kind: 'css', value: 'a[href^="http"]' }],
-      sourcesPanelToggle: [{ kind: 'aria', role: 'button', name: /^\d+\s+sources$/i, pick: 'last' }],
+      sourcesPanelToggle: [
+        { kind: 'testid', value: 'conversation-response-sources', pick: 'last' },
+        { kind: 'aria', role: 'button', name: /^\d+\s+sources$/i, pick: 'last' },
+      ],
       loginWall: commonLogin,
       quotaNotice: [{ kind: 'text', value: commonQuotaResponse }],
     },

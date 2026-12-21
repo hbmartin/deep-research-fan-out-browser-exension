@@ -40,9 +40,10 @@ export type RuntimeRequest =
   | { type: 'provider:discard-blocked-job'; runId: RunId; provider: ProviderId }
   | { type: 'content:hello'; provider: ProviderId; url: string }
   | { type: 'chatgpt:check-plan-start' }
+  | { type: 'chatgpt:completed-plan-report'; title: string; domMarkdown: string; domCitations: DomCitation[] }
   | { type: 'content:launch-trace'; runId: RunId; provider: ProviderId; steps: LaunchStep[] }
   | { type: 'content:state'; runId: RunId; provider: ProviderId; status: ProviderRunStatus; detail?: string; submittedAt?: number; reason?: ContentStateReason; conversationKey?: string; grokExpert?: boolean }
-  | { type: 'content:capture'; runId: RunId; provider: ProviderId; conversationKey?: string; domMarkdown: string; domCitations: DomCitation[]; researchTrail?: CapturedResearchTrail; title?: string; copyControlObserved?: boolean }
+  | { type: 'content:capture'; runId: RunId; provider: ProviderId; conversationKey?: string; domMarkdown: string; domCitations: DomCitation[]; researchTrail?: CapturedResearchTrail; title?: string; copyControlObserved?: boolean; domOnly?: boolean }
   | { type: 'capture:clipboard-read'; requestId: string }
   | { type: 'capture:clipboard-write'; requestId: string; text: string }
   | { type: 'download:blob-create'; requestId: string; text: string }
@@ -50,7 +51,7 @@ export type RuntimeRequest =
   | { type: 'capture:offscreen-result'; requestId: string; ok: boolean; text?: string; error?: string };
 
 export type RuntimeResponse =
-  | { ok: true; diagnostics?: Awaited<ReturnType<typeof readDiagnostics>>; launchCheck?: LaunchCheckResult & { checkId: string; tabId?: number }; chatgptPlan?: 'start' | 'waiting' | 'denied'; runs?: Run[]; run?: Run; job?: CaptureJob; providerState?: ProviderSnapshot }
+  | { ok: true; diagnostics?: Awaited<ReturnType<typeof readDiagnostics>>; launchCheck?: LaunchCheckResult & { checkId: string; tabId?: number }; chatgptPlan?: 'start' | 'waiting' | 'denied'; chatgptReport?: 'accepted' | 'waiting' | 'denied'; runs?: Run[]; run?: Run; job?: CaptureJob; providerState?: ProviderSnapshot }
   | { ok: false; error: string; code?: RuntimeErrorCode; providerState?: ProviderSnapshot };
 
 export type BackgroundEvent = { type: 'runs:changed'; runs: Run[] } | {
@@ -70,7 +71,7 @@ export type BackgroundEvent = { type: 'runs:changed'; runs: Run[] } | {
   captureAccepted?: boolean;
 } | { type: 'content:ping'; provider: ProviderId }
   | { type: 'content:check-launch'; provider: ProviderId; useExistingDraft?: boolean }
-  | { type: 'chatgpt:check-plan-owner'; runId: RunId; conversationKey: string }
+  | { type: 'chatgpt:check-plan-owner'; runId: RunId; conversationKey: string; reportFrameUrl?: string }
   | { type: 'capture:dom-current'; provider: ProviderId; runId?: RunId; conversationKey?: string }
   | { type: 'capture:copy-now'; jobId: string; conversationKey?: string; expiresAt: number }
   | { type: 'content:stop'; runId: RunId };

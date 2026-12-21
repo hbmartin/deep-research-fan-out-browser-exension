@@ -51,4 +51,39 @@ describe('Grok response-root selection', () => {
       domMarkdown: expect.stringContaining('Outer report framing'),
     }));
   });
+
+  it('uses the completed response footer once the live transcript is idle', async () => {
+    document.body.innerHTML = `
+      <div data-testid="chat-transcript-scroller" role="log" aria-busy="true" style="position:fixed">
+        <span style="position:fixed">Thinking…</span>
+        <div id="response-report">
+          <div data-testid="assistant-message" role="article" style="position:fixed">
+            <h2>Final report</h2>
+            <p>Completed report findings and sources.</p>
+          </div>
+          <div data-testid="response-footer-actions">
+            <div role="toolbar" aria-label="Response actions">
+              <button style="position:fixed" aria-label="Copy response">Copy</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <button style="position:fixed" aria-label="Stop reading aloud">Stop reading aloud</button>
+    `;
+    await listener({
+      type: 'content:start', runId: 'grok-run', provider: 'grok', query: 'Research topic', appendString: '',
+      geminiAutoApprove: true, completionDebounceMs: 3000, resumeOnly: true, status: 'researching',
+      conversationKey: 'https://grok.com/c/review',
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(messages).not.toContainEqual(expect.objectContaining({ type: 'content:capture' }));
+
+    document.querySelector('[role="log"]')!.setAttribute('aria-busy', 'false');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(messages.filter((message) => message.type === 'content:capture')).toEqual([
+      expect.objectContaining({
+        domMarkdown: expect.stringContaining('Completed report findings and sources.'), copyControlObserved: true,
+      }),
+    ]);
+  });
 });
