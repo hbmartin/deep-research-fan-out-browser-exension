@@ -3,6 +3,7 @@ import { ADAPTERS } from '../src/adapters';
 import type { BackgroundEvent, RuntimeRequest } from '../src/messages';
 import { findElement } from '../src/selectors';
 import type { ProviderId } from '../src/types';
+import { LAUNCH_CHECK_TIMEOUT_MS } from '../src/launch-trace';
 
 const query = 'Research topic\nCompare the evidence';
 let listener: (event: BackgroundEvent) => Promise<unknown>;
@@ -357,7 +358,7 @@ describe('provider launch', () => {
 
 describe('ChatGPT model switch', () => {
   /** A picker with the original model on High. Deep research is listed only on Instant. */
-  function modelPicker({ closesOnChoice = false, research = true, staysOnInstant = false } = {}) {
+  function modelPicker({ closesOnChoice = false, research = true, raisesEffort = (): boolean => true } = {}) {
     const fixture = page(`
       <button id="tools" aria-label="Add files and more" aria-expanded="false" style="position:fixed"></button>
       <button id="model" aria-label="select chatgpt model" aria-haspopup="menu" aria-expanded="false" data-selected-reasoning-effort="high" style="position:fixed"></button>
@@ -389,7 +390,7 @@ describe('ChatGPT model switch', () => {
         const { key } = event as KeyboardEvent;
         if (key === 'Escape') return close();
         const next = state.level + (key === 'ArrowLeft' ? -1 : 1);
-        if ((state.model !== 'Default' && key === 'ArrowLeft') || (staysOnInstant && key === 'ArrowRight') || !efforts[next]) return;
+        if ((state.model !== 'Default' && key === 'ArrowLeft') || !efforts[next] || (key === 'ArrowRight' && !raisesEffort())) return;
         state.level = next;
         model.setAttribute('data-selected-reasoning-effort', efforts[next]!);
         render();
@@ -449,9 +450,34 @@ describe('ChatGPT model switch', () => {
   });
 
   it('says so when a setup check could not put the model back', async () => {
-    const { state } = modelPicker({ staysOnInstant: true });
+    const { state } = modelPicker({ raisesEffort: () => false });
     const result = await check();
     expect(result).toMatchObject({ ready: true, detail: expect.stringContaining('Choose your usual model again.') });
     expect(state.level).toBe(0);
+  });
+
+  it('says so once when both attempts to put the model back fail', async () => {
+    modelPicker({ research: false, raisesEffort: () => false });
+    const result = await check();
+    expect(result.ready).toBe(false);
+    expect(result.detail.split('Choose your usual model again.')).toHaveLength(2);
+  });
+
+  it.each(['fails', 'runs out of time'])('puts the model back after a setup check whose first attempt %s', async (reason) => {
+    const deadline = new AbortController();
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => (ms === LAUNCH_CHECK_TIMEOUT_MS ? deadline : new AbortController()).signal);
+    let presses = 0;
+    const { state } = modelPicker({
+      research: false,
+      raisesEffort: () => {
+        presses += 1;
+        if (presses === 1 && reason === 'runs out of time') deadline.abort();
+        return presses > 1;
+      },
+    });
+    const result = await check();
+    expect(result).toMatchObject({ ready: false, detail: expect.not.stringContaining('Choose your usual model') });
+    expect(result.steps.at(-1)).toMatchObject({ stage: 'modePrerequisite', outcome: 'restored' });
+    expect(state).toEqual({ model: 'Astra', level: 2 });
   });
 });

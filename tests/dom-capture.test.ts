@@ -298,4 +298,15 @@ describe('report Markdown', () => {
       { title: 'Web source 1', sourceList: true }, { title: 'Labelled source', sourceList: true },
     ]);
   });
+
+  it.each([
+    ['inside a card', '<div><span>Protected</span> routes <span>study</span></div><p>Evidence summary</p>'],
+    ['beside a site name', '<div><span>example.com</span><span>Protected <span>routes</span> study</span></div><p>Evidence <span>summary</span> text</p>'],
+    ['directly in the link', 'Protected <span>routes</span> <span>study</span>'],
+  ])('keeps a source title with inline formatting whole %s', (_name, html) => {
+    const panel = visible(document.createElement('div'));
+    panel.innerHTML = `<a href="https://example.com/study">${html}</a>`;
+    document.body.replaceChildren(panel);
+    expect(sourceLinkInventory(panel).map(({ title }) => title)).toEqual(['Protected routes study']);
+  });
 });

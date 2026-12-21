@@ -397,10 +397,9 @@ function chatGptModelPicker(record: RecordLaunchStep) {
         if (!signal.aborted) await close(signal);
       }
     },
-    /** Tries once to undo what `selectInstant` changed. Returns false if the model may still differ. */
+    /** Undoes what `selectInstant` changed. Returns false if the model may still differ, and can then be tried again. */
     async restore(signal: AbortSignal): Promise<boolean> {
       if (!changed || !original) return true;
-      changed = false;
       const { effort: originalEffort, level: originalLevel, model } = original;
       let restored = false;
       try {
@@ -411,7 +410,7 @@ function chatGptModelPicker(record: RecordLaunchStep) {
       } catch {
         restored = false;
       }
-      changed = false;
+      if (restored) changed = false;
       record({ stage: 'modePrerequisite', outcome: restored ? 'restored' : 'failed' });
       return restored;
     },
@@ -679,7 +678,9 @@ async function checkLaunch(adapter: ProviderAdapter, invalidated: AbortSignal, u
   });
   // A check must not leave the account on a different model.
   const restored = await modelPicker.restore(AbortSignal.any([invalidated, AbortSignal.timeout(MODEL_RESTORE_TIMEOUT_MS)]));
-  return { ...result, detail: restored ? result.detail : `${result.detail} ${MODEL_NOT_RESTORED}`, steps };
+  // Setup may have reported an earlier failed attempt.
+  const detail = result.detail.replace(` ${MODEL_NOT_RESTORED}`, '');
+  return { ...result, detail: restored ? detail : `${detail} ${MODEL_NOT_RESTORED}`, steps };
 }
 
 async function automate(run: ActiveRun, record: RecordLaunchStep): Promise<void> {

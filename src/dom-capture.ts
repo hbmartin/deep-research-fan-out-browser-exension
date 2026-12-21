@@ -45,11 +45,23 @@ export function domCitationInventory(root: HTMLElement, adapter: ProviderAdapter
   });
 }
 
+/** Text beside inline elements belongs to one line, as in `<b>Protected</b> routes`. */
+function hasRunningText(element: Element): boolean {
+  return !element.querySelector('div, p')
+    && Array.from(element.childNodes).some((node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim());
+}
+
 export function renderedLines(element: Element): string[] {
   const rendered = element instanceof HTMLElement ? element.innerText : element.textContent;
   const lines = (rendered ?? '').split(/\n+/).map(normalizeVisibleText).filter(Boolean);
+  if (hasRunningText(element)) return lines;
+  let whole: Element | undefined;
   const leaves = Array.from(element.querySelectorAll<HTMLElement>('div, span, p, a'))
-    .filter((item) => item.children.length === 0)
+    .filter((item) => {
+      if (whole?.contains(item) || (item.children.length && !hasRunningText(item))) return false;
+      whole = item;
+      return true;
+    })
     .map((item) => normalizeVisibleText(item.textContent ?? ''))
     .filter(Boolean);
   const distinctLeaves = leaves.filter((line, index) => line !== leaves[index - 1]);
