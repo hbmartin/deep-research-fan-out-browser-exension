@@ -249,6 +249,8 @@ export interface CaptureJob {
   domMarkdown: string;
   domCitations: DomCitation[];
   copyControlObserved?: boolean;
+  /** The verified report body is separate from the conversation copy button. */
+  domOnly?: boolean;
   researchTrail?: CapturedResearchTrail;
   title?: string;
 }

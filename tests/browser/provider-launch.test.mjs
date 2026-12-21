@@ -229,7 +229,47 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
   }
 });
 
-test('ChatGPT starts the embedded plan once in a run-owned conversation', { timeout: 40_000 }, async (t) => {
+test('Claude and Grok save completed reports from their live page layouts', { timeout: 45_000 }, async (t) => {
+  const { panel, useScenario } = await openFixtureBrowser(t);
+  useScenario('completed-reports');
+  await panel.evaluate(async () => {
+    const disable = { enabled: false, appendString: '', completionDebounceMs: 3000 };
+    const enable = { ...disable, enabled: true };
+    await chrome.storage.sync.set({ 'settings.provider.chatgpt.v1': disable, 'settings.provider.gemini.v1': disable,
+      'settings.provider.claude.v1': enable, 'settings.provider.grok.v1': enable });
+  });
+  await panel.getByLabel('Research query').fill(query);
+  await panel.getByRole('button', { name: 'Run deep research', exact: true }).click();
+  const latestRun = () => panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs?.[0]);
+  const deadline = Date.now() + 30_000;
+  let run = await latestRun();
+  while ([run?.providerRuns.claude?.status, run?.providerRuns.grok?.status].some((status) => status !== 'complete') && Date.now() < deadline) {
+    await delay(100);
+    run = await latestRun();
+  }
+  assert.equal(run?.providerRuns.claude?.status, 'complete', JSON.stringify(run?.providerRuns.claude));
+  assert.equal(run?.providerRuns.grok?.status, 'complete', JSON.stringify(run?.providerRuns.grok));
+  const captures = await panel.evaluate(async () => {
+    const database = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('deep-research-fan-out');
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => resolve(request.result);
+    });
+    try {
+      return await new Promise((resolve, reject) => {
+        const request = database.transaction('captures').objectStore('captures').getAll();
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => resolve(request.result);
+      });
+    } finally { database.close(); }
+  });
+  const claude = captures.find((capture) => capture.title === 'Claude’s full report');
+  assert.match(claude?.rawMarkdown ?? '', /complete methodology/);
+  assert.doesNotMatch(claude.rawMarkdown, /brief conversation summary/);
+  assert.match(captures.find((capture) => capture.title === 'Grok’s finished report')?.rawMarkdown ?? '', /cited research/);
+});
+
+test('ChatGPT starts the owned plan once and captures only the completed embedded report', { timeout: 45_000 }, async (t) => {
   const { browser, panel, useScenario } = await openFixtureBrowser(t);
   useScenario('plan-start');
   await panel.getByLabel('Research query').fill(query);
@@ -256,8 +296,8 @@ test('ChatGPT starts the embedded plan once in a run-owned conversation', { time
   }
   assert.equal(await card(tab).getByRole('main').getAttribute('data-starts'), '1');
   assert.deepEqual((await readFixture(tab)).sent, [{ text: query, mode: true }]);
-  const runs = await panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs);
-  assert.equal(runs[0]?.providerRuns?.chatgpt?.status, 'researching');
+  const chatgptRun = () => panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs?.[0]?.providerRuns?.chatgpt);
+  assert.equal((await chatgptRun())?.status, 'researching');
 
   await tab.evaluate(() => {
     const frame = document.querySelector('iframe[title="Deep research"]');
@@ -270,4 +310,47 @@ test('ChatGPT starts the embedded plan once in a run-owned conversation', { time
   await delay(900);
   assert.equal(await card(tab, 1).getByRole('main').getAttribute('data-starts'), '0');
   assert.equal(await card(unowned).getByRole('main').getAttribute('data-starts'), '0');
+
+  const renderReport = (frame, complete) => frame.getByRole('main').evaluate((main, done) => {
+    main.dispatchEvent(new Event('fixture:render-report'));
+    if (done) main.dispatchEvent(new Event('fixture:complete-report'));
+  }, complete);
+  await renderReport(card(tab), false);
+  await renderReport(card(tab, 1), true);
+  await renderReport(card(unowned), true);
+  await delay(2500);
+  assert.equal((await chatgptRun())?.status, 'researching');
+  assert.equal((await diagnostics(panel)).events.filter((event) => event.provider === 'chatgpt' && event.event === 'capture.accept').length, 0);
+
+  await tab.locator('iframe[title="Deep research"]').nth(1).evaluate((frame) => frame.remove());
+  await card(tab).getByRole('main').evaluate((main) => main.dispatchEvent(new Event('fixture:complete-report')));
+  const captureDeadline = Date.now() + 12_000;
+  let provider = await chatgptRun();
+  while (provider?.status !== 'complete' && Date.now() < captureDeadline) {
+    await delay(100);
+    provider = await chatgptRun();
+  }
+  assert.equal(provider?.status, 'complete', JSON.stringify(provider));
+  const capture = await panel.evaluate(async (id) => {
+    const database = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('deep-research-fan-out');
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => resolve(request.result);
+    });
+    try {
+      return await new Promise((resolve, reject) => {
+        const request = database.transaction('captures').objectStore('captures').get(id);
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => resolve(request.result);
+      });
+    } finally { database.close(); }
+  }, provider.captureId);
+  assert.equal(capture?.title, 'Bicycle commuting evidence');
+  assert.equal(capture.captureMethod, 'dom_only');
+  assert.match(capture.rawMarkdown, /^# Bicycle commuting evidence\n/);
+  assert.match(capture.rawMarkdown, /Protected routes improved travel-time reliability/);
+  assert.match(capture.rawMarkdown, /\[Transit study\]\(https:\/\/example.org\/transit-study\)/);
+  assert.doesNotMatch(capture.rawMarkdown, /Research completed|Proposed research plan|Export/);
+  assert.equal(capture.citations[0]?.url, 'https://example.org/transit-study');
+  assert.equal((await diagnostics(panel)).events.filter((event) => event.provider === 'chatgpt' && event.event === 'capture.accept').length, 1);
 });

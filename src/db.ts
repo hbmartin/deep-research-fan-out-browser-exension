@@ -117,7 +117,8 @@ function validCaptureJob(value: unknown): value is CaptureJob {
     && (value.failurePending === undefined || typeof value.failurePending === 'boolean')
     && (value.tabUnavailable === undefined || typeof value.tabUnavailable === 'boolean')
     && (value.deferredForNavigation === undefined || typeof value.deferredForNavigation === 'boolean')
-    && (value.copyControlObserved === undefined || typeof value.copyControlObserved === 'boolean');
+    && (value.copyControlObserved === undefined || typeof value.copyControlObserved === 'boolean')
+    && (value.domOnly === undefined || typeof value.domOnly === 'boolean');
 }
 
 export interface CaptureJobInspection {
@@ -167,7 +168,7 @@ function normalizeCaptureJobRecord(value: unknown, expectedId?: string): Capture
     delete repaired.title;
     changed = true;
   }
-  for (const key of ['tabUnavailable', 'deferredForNavigation', 'copyControlObserved', 'failurePending'] as const) {
+  for (const key of ['tabUnavailable', 'deferredForNavigation', 'copyControlObserved', 'failurePending', 'domOnly'] as const) {
     if (repaired[key] !== undefined && typeof repaired[key] !== 'boolean') {
       delete repaired[key];
       changed = true;

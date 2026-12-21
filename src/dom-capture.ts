@@ -1,3 +1,4 @@
+import TurndownService from 'turndown';
 import type { ProviderAdapter } from './adapters';
 import { normalizeUrl } from './citations';
 import { cloneVisibleContent, findAll, isEffectivelyHidden } from './selectors';
@@ -15,7 +16,7 @@ export function normalizeVisibleText(value: string): string {
 
 function citationAnchors(root: HTMLElement, adapter: ProviderAdapter): HTMLAnchorElement[] {
   return findAll(adapter.selectors.citationAnchors, root, { extractionRoot: root })
-    .filter((element): element is HTMLAnchorElement => element instanceof HTMLAnchorElement);
+    .filter((element): element is HTMLAnchorElement => element.tagName === 'A');
 }
 
 export function domCitationCount(root: HTMLElement, adapter: ProviderAdapter): number {
@@ -133,8 +134,8 @@ function structurallySeparatedText(root: HTMLElement): string {
       output += node.textContent ?? '';
       return;
     }
-    if (!(node instanceof HTMLElement)) return;
-    const separatesText = TEXT_BOUNDARY_ELEMENTS.has(node.tagName);
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const separatesText = TEXT_BOUNDARY_ELEMENTS.has((node as Element).tagName);
     if (separatesText) boundary();
     for (const child of Array.from(node.childNodes)) visit(child);
     if (separatesText) boundary();
@@ -171,6 +172,12 @@ export function createResponseSnapshot(root: HTMLElement): ResponseSnapshot {
     },
   });
   return snapshot;
+}
+
+export function contentToMarkdown(content: HTMLElement): string {
+  const turndown = new TurndownService({ headingStyle: 'atx', bulletListMarker: '-', codeBlockStyle: 'fenced' });
+  turndown.addRule('removeUnsafe', { filter: ['form', 'input', 'textarea'], replacement: () => '' });
+  return turndown.turndown(content).trim();
 }
 
 function isTextMatch(text: string, pattern?: RegExp, maximumLength?: number): boolean {

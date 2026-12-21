@@ -87,4 +87,41 @@ describe('Claude current-response selection', () => {
     expect(snapshot.domMarkdown).toContain('Outer report text');
     expect(snapshot.domMarkdown.match(/Nested report text/g)).toHaveLength(1);
   });
+
+  it('recovers a finished research artifact after a reload during submission', async () => {
+    document.body.innerHTML = `
+      <div style="position:fixed" data-testid="assistant-message" data-is-streaming="false">
+        <button style="position:fixed" data-cds="CardLink" aria-label="Agent workflows: Research complete, 40 sources. Open research panel.">Research complete</button>
+        <p>A brief chat summary.</p>
+        <span style="position:fixed" role="button" data-testid="artifact-card-open" aria-label="View Full research report">Full research report</span>
+        <div role="toolbar" data-testid="message-actions"><button style="position:fixed" data-testid="action-bar-copy" aria-label="Copy">Copy</button></div>
+      </div>
+      <div role="region" aria-label="Artifact panel: Unrelated report"><div role="group" aria-label="Unrelated report"><div class="standard-markdown"><h1>Unrelated report</h1></div></div></div>
+    `;
+    const openArtifact = vi.fn(() => {
+      document.body.insertAdjacentHTML('beforeend', `
+        <div role="region" aria-label="Artifact panel: Full research report">
+          <div role="group" aria-label="Copy"><div class="standard-markdown">Toolbar markup</div></div>
+          <div role="group" aria-label="Full research report"><div class="standard-markdown">
+            <h1>Full research report</h1><p>Several controlled studies tested intervention effects. <a href="https://example.com/study">Read the study</a>.</p>
+          </div></div>
+        </div>
+      `);
+    });
+    document.querySelector('[data-testid="artifact-card-open"]')!.addEventListener('click', openArtifact);
+    await listener({
+      type: 'content:start', runId: 'claude-run', provider: 'claude', query: 'Research topic', appendString: '',
+      geminiAutoApprove: true, completionDebounceMs: 3000, resumeOnly: true, status: 'submitting',
+      conversationKey: 'https://claude.ai/chat/review',
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(openArtifact).toHaveBeenCalledTimes(1);
+    expect(messages).toContainEqual(expect.objectContaining({ type: 'content:state', status: 'researching' }));
+    const result = messages.find((message) => message.type === 'content:capture');
+    expect(result).toMatchObject({
+      domOnly: true, title: 'Full research report',
+      domMarkdown: expect.stringContaining('https://example.com/study'),
+    });
+    expect(result?.domMarkdown).not.toMatch(/brief chat summary|Unrelated report|Toolbar markup/);
+  });
 });

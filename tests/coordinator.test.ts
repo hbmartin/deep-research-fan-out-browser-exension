@@ -3705,6 +3705,18 @@ describe('durable acceptance and state recovery regressions', () => {
     expect((await getRun(stored.id))?.providerRuns.chatgpt?.conversationKey)
       .toBe('https://chatgpt.com/c/bound');
   });
+  it('uses the verified tab conversation when a same-document provider sender still has its entry URL', async () => {
+    const stored = run({claude:provider('claude',1,'submitting')});
+    await putRun(stored);
+    const sender = contentSender(1, 'https://claude.ai/new');
+    sender.frameId = 0;
+    sender.tab!.url = 'https://claude.ai/chat/current';
+    const message = { type: 'content:state', runId: stored.id, provider: 'claude', status: 'researching' } as const;
+    await expect(coordinatorTestHooks.handleRequest({ ...message, conversationKey: 'https://claude.ai/chat/other' }, sender))
+      .resolves.toMatchObject({ ok: false, code: 'conversation_mismatch' });
+    await expect(coordinatorTestHooks.handleRequest({ ...message, conversationKey: 'https://claude.ai/chat/current' }, sender))
+      .resolves.toMatchObject({ ok: true, providerState: { status: 'researching', conversationKey: 'https://claude.ai/chat/current' } });
+  });
   it('preserves the bound conversation through recoverable navigation and clears detachment on return', async () => {
     const stored = run({chatgpt:provider('chatgpt',1,'researching')});
     stored.providerRuns.chatgpt!.conversationKey = 'https://chatgpt.com/c/bound';

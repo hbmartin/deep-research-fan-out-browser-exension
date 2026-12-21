@@ -1,14 +1,13 @@
-import TurndownService from 'turndown';
-import { ADAPTERS, classifyProviderPage, conversationKeysMatch, GROK_EXPERT_OPTION, GROK_EXPERT_SELECTED, GROK_MODEL_PICKER, normalizeConversationKey, providerFromLocation, type ProviderAdapter, type ProviderPageIdentity, type SelectorChain } from '@/src/adapters';
+import { ADAPTERS, classifyProviderPage, conversationKeysMatch, GROK_EXPERT_OPTION, GROK_EXPERT_SELECTED, GROK_MODEL_PICKER, GROK_STOP_CONTROL, normalizeConversationKey, providerFromLocation, type ProviderAdapter, type ProviderPageIdentity, type SelectorChain } from '@/src/adapters';
 import { tokenContainment } from '@/src/citations';
 import { isChatGptPlanUrl } from '@/src/chatgpt-plan';
-import { createFinalResponseBaseline, createResponseSnapshot, domCitationCount, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, normalizeActivityText, responseFingerprint, shouldOpenSourceToggle, sourceToggleState, type FinalResponseBaseline, type ResponseSnapshot, type StableResponseCandidate } from '@/src/dom-capture';
+import { contentToMarkdown, createFinalResponseBaseline, createResponseSnapshot, domCitationCount, domCitationInventory, evaluateStableResponse, isClarifyingResponse, isNewFinalResponse, isProgressResponse, isQuotaResponse, mergeCitationInventories, normalizeActivityText, responseFingerprint, shouldOpenSourceToggle, sourceToggleState, type FinalResponseBaseline, type ResponseSnapshot, type StableResponseCandidate } from '@/src/dom-capture';
 import { ContentMessageError, sendContentMessage } from '@/src/content-messaging';
 import { PROGRESS_TRAILING_DURATION } from '@/src/durations';
 import { currentText, draftMatches, hasOtherDraft, injectQuery, submitWithEnter } from '@/src/injection';
 import { collectLaunchSteps, grokExpertQuery, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_TIMEOUT_MS, type LaunchCheckResult, type LaunchResearchMode, type LaunchStep, type RecordLaunchStep } from '@/src/launch-trace';
 import type { BackgroundEvent, ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot } from '@/src/messages';
-import { findAll, findElement, findElementMatch } from '@/src/selectors';
+import { findAll, findElement, findElementMatch, isEffectivelyHidden } from '@/src/selectors';
 import { captureGrokResearchTrail } from '@/src/sources';
 import { isSetupProviderStatus } from '@/src/state';
 import { isTerminalProviderStatus, type ProviderRunStatus, type RunId } from '@/src/types';
@@ -557,7 +556,8 @@ async function automate(run: ActiveRun, record: RecordLaunchStep): Promise<void>
   const submitted = await waitFor(() => {
     const chatgptPlan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : null;
     if (chatgptPlan && chatgptPlan !== existingChatGptPlan) return composer;
-    const text = composer instanceof HTMLTextAreaElement ? composer.value : composer.textContent ?? '';
+    const editor = composer.isConnected ? composer : findElement(adapter.selectors.composer);
+    const text = editor ? currentText(editor) : '';
     const latestResponse = candidateResponseRoots(adapter).at(-1) ?? null;
     const streaming = findStreamingIndicator(adapter, latestResponse);
     const plan = adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
@@ -574,12 +574,6 @@ async function automate(run: ActiveRun, record: RecordLaunchStep): Promise<void>
   observeConversation(run);
   record({ stage: 'result', outcome: 'submitted' });
   reportEventually('researching', undefined, Date.now());
-}
-
-function contentToMarkdown(content: HTMLElement): string {
-  const turndown = new TurndownService({ headingStyle: 'atx', bulletListMarker: '-', codeBlockStyle: 'fenced' });
-  turndown.addRule('removeUnsafe', { filter: ['form', 'input', 'textarea'], replacement: () => '' });
-  return turndown.turndown(content).trim();
 }
 
 function normalizeResponseRoots(roots: readonly HTMLElement[]): HTMLElement[] {
@@ -656,11 +650,11 @@ function findTrustedPageQuotaNotice(
   )) ?? null;
 }
 
-function currentResponseSnapshot(
+async function currentResponseSnapshot(
   adapter: ProviderAdapter,
   expectedRunId?: RunId,
   expectedConversationKey?: string,
-): CurrentResponseSnapshot {
+): Promise<CurrentResponseSnapshot> {
   const pageIdentity = classifyProviderPage(location.href, adapter.id);
   if (pageIdentity.kind === 'unsupported') {
     throw new Error(`The current ${adapter.label} page is not a conversation or entry page.`);
@@ -678,7 +672,11 @@ function currentResponseSnapshot(
   }
   const root = candidateResponseRoots(adapter).at(-1);
   if (!root) throw new Error(`No ${adapter.label} response is available to copy.`);
-  const snapshot = createResponseSnapshot(root);
+  const report = adapter.id === 'claude' ? await claudeArtifactReport(root, AbortSignal.timeout(6000)) : root;
+  if (currentConversationKey && !conversationKeysMatch(currentConversationKey, normalizeConversationKey(location.href, adapter.id), adapter.id)) {
+    throw new Error('The provider tab moved to a different conversation while opening its report.');
+  }
+  const snapshot = createResponseSnapshot(report);
   const domMarkdown = contentToMarkdown(snapshot.content);
   if (!snapshot.text || !domMarkdown) throw new Error(`The current ${adapter.label} response is empty.`);
   return {
@@ -687,7 +685,7 @@ function currentResponseSnapshot(
     activeRunId: active?.id,
     conversationKey: currentConversationKey,
     domMarkdown,
-    domCitations: domCitationInventory(root, adapter, snapshot),
+    domCitations: domCitationInventory(report, adapter, snapshot),
   };
 }
 
@@ -714,12 +712,57 @@ function isModalBlockedControl(control: HTMLElement, root: HTMLElement): boolean
     && Array.from(obscuringAncestors(control)).some((ancestor) => rootObscurers.has(ancestor));
 }
 
-function findChatGptPlanFrame(): HTMLElement | null {
+function chatGptPlanFrames(): HTMLIFrameElement[] {
   return findAll([{ kind: 'css', value: 'iframe[title="Deep research" i]' }])
-    .find((frame) => isChatGptPlanUrl(frame.getAttribute('src') ?? undefined)) ?? null;
+    .filter((frame): frame is HTMLIFrameElement => frame.tagName === 'IFRAME' && isChatGptPlanUrl((frame as HTMLIFrameElement).src));
+}
+
+function findChatGptPlanFrame(): HTMLIFrameElement | null {
+  return chatGptPlanFrames()[0] ?? null;
+}
+
+function isClaudeReportComplete(root?: HTMLElement | null): boolean {
+  return !!root?.matches('[data-testid="assistant-message"][data-is-streaming="false"]')
+    && Boolean(findElementMatch([{ kind: 'css', value: 'button[data-cds="CardLink"][aria-label*="Research complete," i]' }], root));
+}
+
+async function claudeArtifactReport(root: HTMLElement, signal: AbortSignal): Promise<HTMLElement> {
+  if (!isClaudeReportComplete(root)) return root;
+  const cards = root.querySelectorAll<HTMLElement>('[data-testid="artifact-card-open"][aria-label^="View "]');
+  if (cards.length !== 1) return root;
+  const card = cards[0]!;
+  const title = card.getAttribute('aria-label')!.slice('View '.length).trim();
+  const body = () => {
+    const pane = Array.from(document.querySelectorAll<HTMLElement>('[role="region"][aria-label^="Artifact panel: "]'))
+      .find((element) => element.getAttribute('aria-label') === `Artifact panel: ${title}` && !isEffectivelyHidden(element));
+    const markdown = [...(pane?.querySelectorAll<HTMLElement>('[role="group"][aria-label] .standard-markdown') ?? [])]
+      .find((element) => element.closest('[role="group"]')?.getAttribute('aria-label') === title);
+    return markdown?.querySelector('h1, h2, h3, p, li') ? markdown : null;
+  };
+  const existing = body();
+  if (existing) return existing;
+  signal.throwIfAborted();
+  card.click();
+  const loaded = await waitFor(body, 5000, signal);
+  signal.throwIfAborted();
+  if (!loaded) throw new Error('Claude’s completed artifact did not open.');
+  return loaded;
+}
+
+function isGrokReportComplete(root?: HTMLElement | null): boolean {
+  if (!root?.matches('[data-testid="assistant-message"]') || !root.parentElement?.matches('[id^="response-"]')
+    || !root.closest('[data-testid="chat-transcript-scroller"][aria-busy="false"]')) return false;
+  const footer = root.nextElementSibling;
+  return Boolean(footer?.matches('[data-testid="response-footer-actions"]')
+    && footer.querySelector('[role="toolbar"][aria-label="Response actions" i] button[aria-label="Copy response" i]:not(:disabled):not([aria-disabled="true" i])'));
 }
 
 function findStreamingIndicator(adapter: ProviderAdapter, root?: HTMLElement | null): HTMLElement | null {
+  if (adapter.id === 'claude' && isClaudeReportComplete(root)) return null;
+  if (adapter.id === 'grok') {
+    const busy = findElement([{ kind: 'css', value: '[data-testid="chat-transcript-scroller"][aria-busy="true"]' }]);
+    if (busy || isGrokReportComplete(root)) return findElement(GROK_STOP_CONTROL) ?? busy;
+  }
   const visible = findElement(adapter.selectors.streamingIndicator);
   if (visible || !root) return visible;
   const rootObscurers = obscuringAncestors(root);
@@ -860,8 +903,14 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
           || !conversationKeysMatch(capturingRun.conversationKey, pageIdentity.key, capturingRun.adapter.id)))) {
       throw new Error('Cannot capture an unverified or different provider conversation.');
     }
-    const initialSnapshot = createResponseSnapshot(root);
-    const before = domCitationInventory(root, capturingRun.adapter, initialSnapshot);
+    const reportRoot = capturingRun.adapter.id === 'claude' ? await claudeArtifactReport(root, capturingRun.abort.signal) : root;
+    assertCurrent(capturingRun);
+    if (pageIdentity.kind === 'conversation' && !conversationKeysMatch(pageIdentity.key,
+      normalizeConversationKey(location.href, capturingRun.adapter.id), capturingRun.adapter.id)) {
+      throw new Error('The provider conversation changed while opening its report.');
+    }
+    const initialSnapshot = createResponseSnapshot(reportRoot);
+    const before = domCitationInventory(reportRoot, capturingRun.adapter, initialSnapshot);
     const title = initialSnapshot.content.querySelector('h1, h2, h3')?.textContent?.trim();
     await capturingRun.reporter.idle();
     assertCurrent(capturingRun);
@@ -900,7 +949,7 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
       }
       if (initialToggleState === 'unknown' && after.length < before.length) after = before;
     }
-    const refreshedSnapshot = root.isConnected ? createResponseSnapshot(root) : undefined;
+    const refreshedSnapshot = reportRoot.isConnected ? createResponseSnapshot(reportRoot) : undefined;
     const finalContent = refreshedSnapshot && refreshedSnapshot.text.length >= initialSnapshot.text.length
       ? refreshedSnapshot.content
       : initialSnapshot.content;
@@ -917,6 +966,7 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
         researchTrail,
         title,
         copyControlObserved,
+        ...(reportRoot === root ? {} : { domOnly: true }),
       });
       applyProviderState(capturingRun, response?.providerState ?? {
         status: 'capturing',
@@ -1319,8 +1369,10 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
   const streaming = findStreamingIndicator(adapter, latestExistingResponse);
   const plan = adapter.id === 'chatgpt' ? findChatGptPlanFrame() : adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
   const setup = isSetupProviderStatus(event.status);
+  const providerReportObserved = adapter.id === 'claude' ? isClaudeReportComplete(latestExistingResponse)
+    : adapter.id === 'grok' && isGrokReportComplete(latestExistingResponse);
   const resumedSubmissionConfirmed = !setup && event.status === 'submitting'
-    && (Boolean(streaming) || Boolean(plan));
+    && (Boolean(streaming) || Boolean(plan) || providerReportObserved);
   const resumeExistingResponse = (!setup && event.status !== 'submitting') || resumedSubmissionConfirmed;
   const latestExistingIsCompleted = latestExistingResponse !== null && existingRoots.includes(latestExistingResponse);
   const run: ActiveRun = {
@@ -1392,8 +1444,10 @@ export default defineContentScript({
       if (message.type === 'chatgpt:check-plan-owner' && provider === 'chatgpt') {
         if (!active || active.id !== message.runId || active.stopped || active.captureSent || !active.submissionAttempted) return false;
         const page = observeConversation(active);
-        return page.kind === 'conversation' && conversationKeysMatch(active.conversationKey, page.key, provider)
-          && conversationKeysMatch(page.key, message.conversationKey, provider) && !!findChatGptPlanFrame();
+        if (page.kind !== 'conversation' || !conversationKeysMatch(active.conversationKey, page.key, provider)
+          || !conversationKeysMatch(page.key, message.conversationKey, provider)) return false;
+        if (message.reportFrameUrl === undefined) return !!findChatGptPlanFrame();
+        return chatGptPlanFrames().filter((frame) => frame.src === message.reportFrameUrl).length === 1;
       }
       if (message.type === 'content:start' && message.provider === provider) {
         const attachment = start(message).catch((error) => console.error('Provider startup could not finish.', error));
