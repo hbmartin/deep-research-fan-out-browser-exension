@@ -39,7 +39,7 @@ The browser briefly activates each provider tab during setup so its editor and S
 
 If a chat is already open and no Send was recorded for the run, the extension asks you to start a fresh run. After a recorded Send, the extension keeps watching until it can match the full query to activity in the chat. It never sends the query again. **Copy current** and **Download current** can export the visible response from the run’s tab during the same browser session.
 
-If two Gemini reports share a title and the extension cannot identify the open report, the run needs attention after its automatic retries. Use **Open** and select the intended report in Gemini. Capture resumes if the extension can verify the report.
+If two Gemini reports in one chat share a title and the extension cannot tell which one is open, it saves Gemini’s reply from the conversation with a warning after its automatic retries. Copy the full report from Gemini in that case.
 
 A research run replaces any text that the provider restored in the composer. Only **Test provider setup** leaves an existing draft in place.
 

@@ -5,7 +5,7 @@ import { CHATGPT_PLAN_MATCH, isChatGptPlanUrl } from './chatgpt-plan';
 import { db, queueFailure, acceptCaptureJob, CAPTURE_STORAGE_FAILURE_DETAIL, CaptureJobReviewRequiredError, captureId, captureJobIsEligible, clearCaptureRecovery, commitCaptureJob, deleteJob, discardBlockedCaptureJob, getCapture, getJob, getRedirect, getRun, inspectCaptureJob, inspectCaptureRecovery, isUsableCaptureJobReport, listPausedCaptureJobIds, listRuns, MAX_CAPTURE_ATTEMPTS, nextCaptureJob, normalizeCaptureRecovery, orphanCaptureJob, ORPHAN_JOB_RETENTION_MS, pruneExpiredRedirects, putJob, putRedirect, putRun, scheduleCaptureRecovery, type CaptureJobCursor, type CaptureRecoveryInspection, type CaptureRecoveryNormalization } from './db';
 import { NAVIGATION_DEFERRAL_MS } from './durations';
 import { grokExpertQuery, LAUNCH_CHECK_TIMEOUT_MS, MAX_LAUNCH_STEPS, MODEL_RESTORE_TIMEOUT_MS, type LaunchCheckResult, type LaunchStep } from './launch-trace';
-import { GEMINI_REPORT_ATTENTION, type BackgroundEvent, type ContentStateReason, type CurrentResponseSnapshot, type ProviderSnapshot, type RuntimeErrorCode, type RuntimeRequest, type RuntimeResponse } from './messages';
+import type { BackgroundEvent, ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot, RuntimeErrorCode, RuntimeRequest, RuntimeResponse } from './messages';
 import { createPlatform, handleOffscreenResponse, sendTabEvent, type BrowserPlatform } from './platform';
 import { errorKind, readDiagnostics, trace, traceLaunch } from './diagnostics';
 import { createSaveQueue } from './save-queue';
@@ -128,7 +128,6 @@ function providerSnapshot(provider: ProviderRun): ProviderSnapshot {
     submission: provider.submission,
     researchTimedOutAt: provider.researchTimedOutAt,
     conversationKey: normalizeConversationKey(provider.conversationKey, provider.provider),
-    geminiReportAwaiting: provider.geminiReportAwaiting,
   };
 }
 
@@ -205,7 +204,7 @@ function rememberDetachedSetupPhase(providerRun: ProviderRun): void {
   if (providerRun.status === 'opening' || providerRun.status === 'awaiting_ready' || providerRun.status === 'setting_mode') {
     providerRun.detachedSetupStatus = providerRun.status;
   } else if (providerRun.status === 'submitting') {
-    // Setup enters submitting before it has verified the draft and clicked Send.
+    // The content script records a Send before it clicks, so a pending submission here means Send was not clicked.
     providerRun.detachedSetupStatus = 'setting_mode';
   }
 }
@@ -219,8 +218,10 @@ async function restoreDetachedSetupPhase(runId: string, provider: ProviderId, at
       assertTransition(current.status, next);
       current.status = next;
       current.statusDetail = 'Provider page restored; resuming setup.';
+      // Setup chooses Grok's mode again, so the query of the interrupted pass no longer describes the draft.
+      current.submittedQuery = composeQuery(storedRun.query, current.appendString);
     } else if (current.detachedAt !== undefined) {
-      current.statusDetail = current.geminiReportAwaiting ? GEMINI_REPORT_ATTENTION : 'Provider conversation restored; checking progress.';
+      current.statusDetail = 'Provider conversation restored; checking progress.';
     }
     current.detachedSetupStatus = undefined;
     current.detachedAt = undefined;
@@ -396,7 +397,6 @@ async function startContent(run: Run, provider: ProviderId, resumeOnly = false, 
       submission: providerRun.submission,
       researchTimedOutAt: providerRun.researchTimedOutAt,
       conversationKey: normalizeConversationKey(providerRun.conversationKey, provider),
-      geminiReportAwaiting: providerRun.geminiReportAwaiting,
       captureAccepted,
     } as const;
     await ensureContentReceiver(providerRun.tabId, provider, launchDeadline);
@@ -569,7 +569,6 @@ async function mutateProvider(
   conversationKey?: string,
   sender?: Browser.runtime.MessageSender,
   grokExpert?: boolean,
-  geminiReportAwaiting?: string,
 ): Promise<Run> {
   const { run, value: changed } = await mutateStoredRun(runId, (storedRun) => {
     const providerRun = storedRun.providerRuns[provider];
@@ -602,14 +601,6 @@ async function mutateProvider(
     if (submissionIsUnverified(providerRun) && (status === 'researching' || status === 'awaiting_user')) {
       throw new CoordinatorRequestError('Provider submission has not been verified.', 'invalid_transition', providerSnapshot(providerRun));
     }
-    if (providerRun.geminiReportAwaiting && (status === 'researching' || status === 'awaiting_user')) {
-      throw new CoordinatorRequestError(GEMINI_REPORT_ATTENTION, 'invalid_transition', providerSnapshot(providerRun));
-    }
-    if (reason === 'gemini_report_ambiguous' && (provider !== 'gemini' || sender?.frameId !== 0
-      || status !== 'manual_required' || submissionIsUnverified(providerRun)
-      || typeof geminiReportAwaiting !== 'string' || !geminiReportAwaiting)) {
-      throw new CoordinatorRequestError('The Gemini report could not be associated with this run.', 'invalid_transition', providerSnapshot(providerRun));
-    }
     if ((status === 'opening' || status === 'awaiting_ready' || status === 'setting_mode') && providerRun.status === 'manual_required'
       && (providerRun.detachedSetupStatus === undefined || providerRun.submittedAt !== undefined)) {
       throw new CoordinatorRequestError('Setup can resume only after a recorded pre-submission redirect.', 'invalid_transition', providerSnapshot(providerRun));
@@ -630,12 +621,8 @@ async function mutateProvider(
     }
     // Recording a Send says nothing new about what the user should do.
     const statusDetail = reason === 'submission_attempted' ? providerRun.statusDetail : detail;
-    const awaitingReport = isTerminalProviderStatus(status) ? undefined
-      : providerRun.geminiReportAwaiting ?? (reason === 'gemini_report_ambiguous' ? geminiReportAwaiting : undefined);
-    const changed = providerRun.status !== status || providerRun.statusDetail !== statusDetail
-      || providerRun.submittedQuery !== submittedQuery || providerRun.geminiReportAwaiting !== awaitingReport;
+    const changed = providerRun.status !== status || providerRun.statusDetail !== statusDetail || providerRun.submittedQuery !== submittedQuery;
     providerRun.submittedQuery = submittedQuery;
-    providerRun.geminiReportAwaiting = awaitingReport;
     const firstTimeout = timeout && providerRun.researchTimedOutAt === undefined;
     const enteredResearch = status === 'researching' && providerRun.status !== 'researching';
     const refreshedResearchInterval = status === 'researching' && submittedAt !== undefined
@@ -1599,7 +1586,6 @@ async function queueCapture(
         job.conversationKey = verifiedConversationKey;
         provider.status = 'capturing';
         provider.statusDetail = undefined;
-        provider.geminiReportAwaiting = undefined;
         clearCaptureRecovery(provider);
         storedRun.status = deriveRunStatus(storedRun);
         return storedRun;
@@ -2189,7 +2175,7 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
       case 'content:state': {
         const run = await mutateProvider(
           message.runId, message.provider, message.status, message.detail,
-          message.submittedAt, message.reason, message.conversationKey, sender, message.grokExpert, message.geminiReportAwaiting,
+          message.submittedAt, message.reason, message.conversationKey, sender, message.grokExpert,
         );
         return { ok: true, providerState: providerSnapshot(run.providerRuns[message.provider]!) };
       }

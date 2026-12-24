@@ -545,9 +545,9 @@ describe('submission recovery', () => {
   });
 
   it.each([
-    ['Paris?', 'Tokyo?'],
-    ['Paris?', 'Paris!'],
-  ])('compares the end of a long query including punctuation (%s vs %s)', async (shown, requested) => {
+    ['ends differently', 'Paris?', 'Tokyo?'],
+    ['only contains the query', 'Paris? Then compare it with the earlier findings and explain every difference in detail.', 'Paris?'],
+  ])('rejects a long turn that %s', async (_name, shown, requested) => {
     const prefix = 'Compare the findings based on the evidence. '.repeat(7);
     page(researchOn + userMessage(prefix + shown) + stop, 'claude');
     stored = { status: 'submitting', submission: 'attempted' };
@@ -555,6 +555,20 @@ describe('submission recovery', () => {
     await start({ submission: 'attempted', query: prefix + requested });
     await vi.advanceTimersByTimeAsync(5000);
     expect(stored.submission).toBe('attempted');
+  });
+
+  it.each([
+    ['rendered its Markdown', '**Compare** the `evidence`:\n- first source\n1. Rank them\n2. Explain why',
+      '<p><strong>Compare</strong> the <code>evidence</code>:</p><ul><li>first source</li></ul><ol><li>Rank them</li><li>Explain why</li></ol>'],
+    ['added short labels', query, '<span>You said:</span><p>Research topic</p><p>Compare the evidence</p><span>Deep research</span>'],
+    ['changed its punctuation', 'Is it “Paris” — or not?', 'Is it "Paris" - or not?'],
+  ])('confirms a turn whose provider %s', async (_name, requested, shown) => {
+    page(researchOn + userMessage(shown) + stop, 'claude');
+    stored = { status: 'submitting', submission: 'attempted' };
+    await attach(chat);
+    await start({ submission: 'attempted', query: requested });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(stored).toEqual({ status: 'researching', submission: 'confirmed' });
   });
 
   it('recovers a finished report when the stale pending snapshot loses to a recorded Send', async () => {
@@ -565,6 +579,17 @@ describe('submission recovery', () => {
     await vi.advanceTimersByTimeAsync(12_000);
     expect(reasons()).toEqual(['fresh_run_required', 'submission_confirmed']);
     expect(messages).toContainEqual(expect.objectContaining({ type: 'content:capture' }));
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('asks for attention when a stale pending snapshot meets a recorded Send that it cannot verify', async () => {
+    const { send } = page(researchOn + userMessage('A different prompt') + stop, 'claude');
+    stored = { status: 'submitting', submission: 'attempted' };
+    await attach(chat);
+    await start({ submission: 'pending' });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(stored).toEqual({ status: 'manual_required', submission: 'attempted' });
+    expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', detail: expect.stringContaining('could not be verified yet') }));
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -584,9 +609,45 @@ describe('submission recovery', () => {
     expect(stored).toEqual({ status: 'researching', submission: 'confirmed' });
   });
 
-  it('records the attempt again when only the confirmation reached the coordinator', async () => {
+  it('records the Send before it clicks', async () => {
+    page(researchOn, 'claude');
+    const recorded: string[] = [];
+    document.querySelector('#send')!.addEventListener('click', () => recorded.push(stored.submission));
+    await launch('claude');
+    expect(recorded).toEqual(['attempted']);
+  });
+
+  it('does not send when the Send cannot be recorded first', async () => {
+    const { send } = page(researchOn, 'claude');
+    reject = (message) => (message.reason === 'submission_attempted' ? 'conversation_mismatch' : undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await launch('claude');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(send).not.toHaveBeenCalled();
+    expect(stored).toEqual({ status: 'manual_required', submission: 'pending' });
+    expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', detail: expect.stringContaining('could not be recorded') }));
+  });
+
+  it('leaves Send alone when the foreground deadline passes while the Send is being recorded', async () => {
+    const { send } = page(researchOn, 'claude');
+    const respond = vi.mocked(browser.runtime.sendMessage).getMockImplementation() as unknown as (value: unknown) => Promise<unknown>;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (value: unknown) => {
+      if ((value as { reason?: string }).reason === 'submission_attempted') await new Promise((resolve) => setTimeout(resolve, 6000));
+      return respond(value);
+    });
+    await attach(ADAPTERS.claude.entryUrl);
+    const result = start({ status: 'setting_mode', submission: 'pending', resumeOnly: false, awaitLaunch: true, launchDeadline: Date.now() + 5000 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await result;
+    expect(send).not.toHaveBeenCalled();
+    expect(stored).toEqual({ status: 'manual_required', submission: 'attempted' });
+    expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', detail: expect.stringContaining('timed out') }));
+  });
+
+  it('records a manual Send again when its first report was refused', async () => {
     const { composer } = page(researchOn, 'claude');
-    document.querySelector('#send')!.addEventListener('click', () => { composer.replaceChildren(); moveTo(chat); add(userMessage(query) + stop); });
+    fill(composer, query);
+    stored.status = 'manual_required';
     let lagging = true;
     reject = (message) => {
       if (message.reason !== 'submission_attempted' || !lagging) return undefined;
@@ -594,7 +655,12 @@ describe('submission recovery', () => {
       return 'conversation_mismatch';
     };
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    await launch('claude');
+    const dispatch = await attachWithEvents(ADAPTERS.claude.entryUrl);
+    await start({ status: 'manual_required', submission: 'pending' });
+    dispatch(new MouseEvent('click'), document.querySelector('#send')!);
+    composer.replaceChildren();
+    moveTo(chat);
+    add(userMessage(query) + stop);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(stored).toEqual({ status: 'researching', submission: 'confirmed' });
     expect(reasons()).not.toContain('fresh_run_required');
@@ -690,6 +756,32 @@ describe('submission recovery', () => {
     void start({ provider: 'grok', status: 'setting_mode', submission: 'pending', resumeOnly: false });
     await vi.advanceTimersByTimeAsync(10_000);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('records a manual Send of the plain draft after Grok’s Expert setup was interrupted', async () => {
+    const { composer } = page('<button aria-haspopup="menu" aria-label="Model: Expert" aria-expanded="false" style="position:fixed"></button>', 'grok');
+    const detour = (event: ClipboardEvent) => {
+      if (event.clipboardData?.getData('text/plain') === grokExpertQuery(query)) moveTo('https://grok.com/settings/account');
+    };
+    composer.addEventListener('paste', detour);
+    const dispatch = await attachWithEvents(ADAPTERS.grok.entryUrl);
+    void start({ provider: 'grok', status: 'setting_mode', submission: 'pending', resumeOnly: false });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(messages).toContainEqual(expect.objectContaining({ type: 'content:state', status: 'submitting', grokExpert: true }));
+    expect(reasons()).toEqual(['provider_navigation']);
+
+    // The second pass finds DeepSearch but cannot turn it on, so it leaves the plain query for a manual Send.
+    composer.removeEventListener('paste', detour);
+    composer.replaceChildren();
+    add('<div role="menuitemradio" aria-checked="false" style="position:fixed">DeepSearch</div>');
+    moveTo(ADAPTERS.grok.entryUrl);
+    stored.status = 'setting_mode';
+    void start({ provider: 'grok', status: 'setting_mode', submission: 'pending', resumeOnly: false });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(stored).toEqual({ status: 'manual_required', submission: 'pending' });
+    dispatch(new MouseEvent('click'), document.querySelector('#send')!);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(reasons()).toEqual(['provider_navigation', 'submission_attempted']);
   });
 
   it('rebuilds Grok’s query when a pre-Send detour changes Expert to DeepSearch', async () => {
@@ -822,6 +914,22 @@ describe('ChatGPT model switch', () => {
     expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', detail: restores
       ? 'Automatic setup timed out. Check the provider tab before sending.' : expect.stringContaining('Choose your usual model again.') }));
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('puts the model back or says so when the page changes just before Send: %s', async (restores) => {
+    const { send, state } = modelPicker({ raisesEffort: () => restores });
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (value: unknown) => {
+      const message = value as RuntimeRequest;
+      messages.push(message);
+      if (message.type === 'content:state' && message.reason === 'submission_attempted') vi.stubGlobal('location', new URL('https://chatgpt.com/library'));
+      return { ok: true };
+    });
+    await launch('chatgpt');
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(send).not.toHaveBeenCalled();
+    expect(state.level).toBe(restores ? 2 : 0);
+    expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', detail: restores
+      ? 'The page changed before Send. Check the draft and send it from the provider tab.' : expect.stringContaining('Choose your usual model again.') }));
   });
 
   it('says so when a setup check could not put the model back', async () => {
