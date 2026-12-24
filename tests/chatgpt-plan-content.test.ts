@@ -78,13 +78,13 @@ afterEach(() => {
 });
 
 describe('ChatGPT research card', () => {
-  it('sends a finished report after two matching reads', async () => {
+  it('waits for the report to finish filling in before automatic capture', async () => {
     completeReport({ 1: 'https://example.org/one', 2: 'https://example.org/two_(2024)' });
     await attach();
     await vi.advanceTimersByTimeAsync(500);
     expect(reports()).toEqual([]);
     card.querySelector('.\\_reportPage_1')!.insertAdjacentHTML('beforeend', '<p style="position:fixed">A last section arrives late.</p>');
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(reports()).toEqual([]);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(reports()).toHaveLength(1);
@@ -127,6 +127,23 @@ describe('ChatGPT research card', () => {
     expect(reports()).toHaveLength(1);
   });
 
+  it.each(['manual export', 'automatic capture'])('counts citations added during Sources loading for %s', async (path) => {
+    completeReport({ 1: 'https://example.org/one' });
+    if (path === 'manual export') answer = () => 'denied';
+    await attach();
+    postFromPage({ type: 'deep-research-fan-out:identify-card', token: 'mine' });
+    const exported = path === 'manual export' ? listener({ type: 'chatgpt:read-plan-report', token: 'mine' }) : undefined;
+    setTimeout(() => {
+      card.querySelector('p')!.insertAdjacentHTML('beforeend',
+        ' Additional claim<sup data-citation-index="3" data-citation-interactive="true">3</sup>.');
+    }, 1500);
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(exported ? await exported : reports()[0]).toMatchObject({
+      domMarkdown: expect.stringContaining('Additional claim.'),
+      sourceWarnings: [expect.stringContaining('2 of 3 numbered citations')],
+    });
+  });
+
   it('answers only for the token its page gave it', async () => {
     completeReport({ 1: 'https://example.org/one', 2: 'https://example.org/two' });
     answer = () => 'denied';
@@ -142,7 +159,7 @@ describe('ChatGPT research card', () => {
     expect(listener({ type: 'chatgpt:read-plan-report', token: 'other' })).toBeUndefined();
     await expect(listener({ type: 'chatgpt:confirm-card', token: 'mine' })).resolves.toBe(true);
     const report = listener({ type: 'chatgpt:read-plan-report', token: 'mine' }) as Promise<unknown>;
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(1500);
     await expect(report).resolves.toMatchObject({ title: 'Commuting evidence' });
     card.querySelector('main')!.firstElementChild!.textContent = 'Research in progress';
     await expect(listener({ type: 'chatgpt:read-plan-report', token: 'mine' })).resolves.toBeNull();

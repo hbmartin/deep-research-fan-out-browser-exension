@@ -1,13 +1,15 @@
 import {
   ATTENTION_PROVIDER_STATUSES,
   isTerminalProviderStatus,
+  type ProviderRun,
   type ProviderRunStatus,
+  type ProviderSubmission,
   type Run,
   type RunStatus,
 } from './types';
 
 const transitions: Record<ProviderRunStatus, ReadonlySet<ProviderRunStatus>> = {
-  pending: new Set(['opening', 'abandoned', 'interrupted', 'failed']),
+  pending: new Set(['opening', 'manual_required', 'abandoned', 'interrupted', 'failed']),
   opening: new Set(['awaiting_ready', 'manual_required', 'unauthenticated', 'quota_exhausted', 'interrupted', 'abandoned', 'failed']),
   awaiting_ready: new Set(['setting_mode', 'manual_required', 'unauthenticated', 'quota_exhausted', 'interrupted', 'abandoned', 'failed']),
   setting_mode: new Set(['submitting', 'manual_required', 'awaiting_user', 'unauthenticated', 'quota_exhausted', 'interrupted', 'abandoned', 'failed']),
@@ -33,6 +35,17 @@ const SETUP_PROVIDER_STATUSES: ReadonlySet<ProviderRunStatus> = new Set([
 
 export function isSetupProviderStatus(status: ProviderRunStatus): boolean {
   return SETUP_PROVIDER_STATUSES.has(status);
+}
+
+export function submissionState(
+  { submission, status, submittedAt, conversationKey }: Pick<ProviderRun, 'submission' | 'status' | 'submittedAt' | 'conversationKey'>,
+): ProviderSubmission | undefined {
+  if (submission !== undefined) return submission;
+  // Older runs already in a known conversation keep their existing recovery path.
+  if (isSetupProviderStatus(status)
+    || ((status === 'submitting' || status === 'manual_required') && submittedAt === undefined && conversationKey === undefined)) {
+    return 'pending';
+  }
 }
 
 export function canTransition(from: ProviderRunStatus, to: ProviderRunStatus): boolean {

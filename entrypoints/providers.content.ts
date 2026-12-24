@@ -9,8 +9,8 @@ import { collectLaunchSteps, grokExpertQuery, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_T
 import type { BackgroundEvent, ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot } from '@/src/messages';
 import { findAll, findElement, findElementMatch, isEffectivelyHidden, isVisible } from '@/src/selectors';
 import { captureGrokResearchTrail, captureGrokResponseSources, trailCitations } from '@/src/sources';
-import { isSetupProviderStatus } from '@/src/state';
-import { isTerminalProviderStatus, type DomCitation, type ProviderRunStatus, type RunId } from '@/src/types';
+import { isSetupProviderStatus, submissionState } from '@/src/state';
+import { isTerminalProviderStatus, type DomCitation, type ProviderRunStatus, type ProviderSubmission, type RunId } from '@/src/types';
 import { ProviderReporter } from '@/src/provider-reporting';
 import { ResponseControlIndex, isResponseControlActionable } from '@/src/response-controls';
 
@@ -22,6 +22,7 @@ interface ActiveRun {
   completionDebounceMs: number;
   status: ProviderRunStatus;
   submittedAt?: number;
+  submission?: ProviderSubmission;
   researchTimedOutAt?: number;
   conversationKey?: string;
   reporter: ProviderReporter;
@@ -99,7 +100,7 @@ const PAGE_QUOTA_EXCLUDED_REGION = 'nav, aside, [role="navigation"], [contentedi
 const PLAN_APPENDED_REPORT_MIN_CHARS = 1000;
 const MAX_REPORT_OPEN_ATTEMPTS = 3;
 const EXPORT_TIMEOUT_MS = 15_000;
-const CHAT_ALREADY_STARTED = 'A chat had already started in this tab, so the query was not sent. Send it there if needed.';
+const CHAT_ALREADY_STARTED = 'A chat had already started in this tab and the run’s query could not be verified. Start a fresh run, or export this chat from the provider tab.';
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -109,10 +110,15 @@ function assertCurrent(run: ActiveRun): void {
   if (active !== run || run.stopped || run.captureSent) throw new Error('Provider run is no longer active.');
 }
 
+function hasVerifiedSubmission(run: ActiveRun): boolean {
+  return run.submission === undefined || run.submission === 'confirmed';
+}
+
 function applyProviderState(run: ActiveRun, snapshot: ProviderSnapshot): void {
   if (active !== run || run.stopped || run.captureSent) return;
   run.status = snapshot.status;
   run.submittedAt = snapshot.submittedAt;
+  run.submission = snapshot.submission ?? run.submission;
   run.researchTimedOutAt = snapshot.researchTimedOutAt;
   run.conversationKey = normalizeConversationKey(snapshot.conversationKey, run.adapter.id) ?? run.conversationKey;
   if (snapshot.researchTimedOutAt === undefined) {
@@ -126,14 +132,16 @@ async function report(status: ProviderRunStatus, detail?: string, submittedAt?: 
   if (!active) return;
   const run = active;
   assertCurrent(run);
-  observeConversation(run);
+  const page = observeConversation(run);
+  const conversationKey = page.kind === 'conversation' && (reason === 'submission_confirmed' || reason === 'fresh_run_required')
+    ? page.key : run.conversationKey;
   const continuingResearch = run.status === 'researching' && run.researchTimedOutAt === undefined;
   const reportSubmittedAt = status === 'researching'
     ? submittedAt ?? (continuingResearch ? run.submittedAt : Date.now())
     : run.submittedAt;
   await run.reporter.report({
     type: 'content:state', runId: run.id, provider: run.adapter.id,
-    status, detail, submittedAt: reportSubmittedAt, reason, conversationKey: run.conversationKey,
+    status, detail, submittedAt: reportSubmittedAt, reason, conversationKey,
     ...(grokExpert ? { grokExpert } : {}),
   });
   if (reason === 'provider_navigation') {
@@ -142,6 +150,12 @@ async function report(status: ProviderRunStatus, detail?: string, submittedAt?: 
       || Boolean(run.conversationKey && !conversationKeysMatch(run.conversationKey, page.key, run.adapter.id));
   } else if (status === 'researching') run.navigationReported = false;
   if (!isTerminalProviderStatus(status)) assertCurrent(run);
+}
+
+function requireFreshRun(run: ActiveRun): void {
+  run.submission = 'fresh_run_required';
+  run.manualSetupRequired = true;
+  reportEventually('manual_required', CHAT_ALREADY_STARTED, undefined, 'fresh_run_required');
 }
 
 function reportEventually(status: ProviderRunStatus, detail?: string, submittedAt?: number, reason?: ContentStateReason): void {
@@ -218,6 +232,7 @@ function pressMenuKey(element: HTMLElement, key: keyof typeof MENU_KEY_CODES): v
 }
 
 async function openMenu<T>(trigger: HTMLElement, opened: () => T | null, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
   if (trigger.getAttribute('aria-haspopup') === 'menu') {
     // Some menu triggers open on pointerdown and suppress the subsequent click.
     trigger.dispatchEvent(new PointerEvent('pointerdown', {
@@ -245,6 +260,7 @@ function isExpanded(element: HTMLElement | null | undefined): boolean {
  * Returns whether the trigger reports the menu closed.
  */
 async function closeMenu(trigger: () => HTMLElement | null, item: () => HTMLElement | null, signal: AbortSignal): Promise<boolean> {
+  signal.throwIfAborted();
   const closed = () => isExpanded(trigger()) || item() ? null : true;
   if (closed()) return true;
   pressMenuKey(item() ?? trigger()!, 'Escape');
@@ -533,7 +549,7 @@ async function activateResearchMode(
 
 type LaunchPreparation =
   | { ready: true; composer: HTMLElement; submit?: HTMLElement; existingDraft: boolean; researchMode: LaunchResearchMode }
-  | { ready: false; status: 'manual_required' | 'unauthenticated' | 'quota_exhausted'; detail: string };
+  | { ready: false; status: 'manual_required' | 'unauthenticated' | 'quota_exhausted'; detail: string; freshRunRequired?: true };
 type LaunchMode =
   | { dryRun: true; useExistingDraft?: boolean }
   | { dryRun: false; reportPhase: (status: 'setting_mode' | 'submitting', grokExpert?: boolean) => Promise<void> };
@@ -564,22 +580,24 @@ async function prepareLaunch(
   if (!composer) return { ready: false, status: 'manual_required', detail: 'Page did not become ready after two attempts.' };
   const existingDraft = mode.dryRun && mode.useExistingDraft ? currentText(composer.element).trim() : '';
   if (existingDraft) query = existingDraft;
-  let insertionAttempted = false;
+  let insertedDraft: string | undefined;
   // Sending into a chat that has already started would repeat the query or answer someone else's question.
   const checkPage = (): LaunchPreparation | undefined => {
     const { kind } = classifyProviderPage(location.href, adapter.id);
-    if (mode.dryRun ? kind === 'entry' : kind !== 'conversation') return;
+    if (kind === 'entry') return;
     record({ stage: 'draft', outcome: 'unavailable' });
-    return { ready: false, status: 'manual_required', detail: mode.dryRun ? 'The test tab moved away from the new chat.' : CHAT_ALREADY_STARTED };
+    return { ready: false, status: 'manual_required',
+      detail: mode.dryRun || kind !== 'conversation' ? 'The provider tab moved away from the new chat.' : CHAT_ALREADY_STARTED,
+      freshRunRequired: !mode.dryRun && kind === 'conversation' ? true : undefined };
   };
   const checkComposer = (element: HTMLElement): LaunchPreparation | undefined => {
     const pageBlock = checkPage();
     if (pageBlock || !mode.dryRun) return pageBlock;
-    if (existingDraft && !draftMatches(element, query)) {
+    if ((existingDraft || insertedDraft !== undefined) && !draftMatches(element, insertedDraft ?? query)) {
       record({ stage: 'draft', outcome: 'changed' });
       return { ready: false, status: 'manual_required', detail: 'The existing draft changed during setup.' };
     }
-    if (!existingDraft && !insertionAttempted && hasOtherDraft(element, query, adapter.id === 'chatgpt')) {
+    if (!existingDraft && insertedDraft === undefined && hasOtherDraft(element, query, adapter.id === 'chatgpt')) {
       record({ stage: 'draft', outcome: 'draft_present' });
       return { ready: false, status: 'manual_required', detail: 'The test tab already contains a draft. Open the test tab to review it.' };
     }
@@ -588,6 +606,7 @@ async function prepareLaunch(
   if (initialBlock) return initialBlock;
 
   const fillDraft = async () => {
+    signal.throwIfAborted();
     if (!composer) {
       record({ stage: 'draft', outcome: 'unavailable' });
       return false;
@@ -597,15 +616,22 @@ async function prepareLaunch(
       record({ stage: 'draft', insertion: 'existing', outcome: matched ? 'matched' : 'changed' });
       return matched;
     }
-    insertionAttempted = true;
-    return injectQuery(composer.element, query, (insertion, outcome) => record({ stage: 'draft', outcome, insertion }),
-      { strategy: adapter.draftInsertion, splitLines: import.meta.env.FIREFOX });
+    const editor = composer.element;
+    const filled = await injectQuery(editor, query, (insertion, outcome) => record({ stage: 'draft', outcome, insertion }),
+      { strategy: adapter.draftInsertion, splitLines: import.meta.env.FIREFOX, signal });
+    if (mode.dryRun) insertedDraft = currentText(editor);
+    return filled;
   };
   // ChatGPT inserts its research token into the editor at the draft's caret. A draft that fails here is retried below.
   if (adapter.id === 'chatgpt') await fillDraft();
+  signal.throwIfAborted();
+  const afterDraft = checkPage();
+  if (afterDraft) return afterDraft;
   if (!mode.dryRun) await mode.reportPhase('setting_mode');
   signal.throwIfAborted();
   const activation = await activateResearchMode(adapter, signal, record, modelPicker);
+  const afterMode = checkPage();
+  if (afterMode) return afterMode;
   const grokExpert = 'mode' in activation && activation.mode === 'grok-expert';
   if ('mode' in activation && !mode.dryRun) await mode.reportPhase('submitting', grokExpert);
   signal.throwIfAborted();
@@ -683,52 +709,77 @@ async function checkLaunch(adapter: ProviderAdapter, invalidated: AbortSignal, u
   return { ...result, detail: restored ? detail : `${detail} ${MODEL_NOT_RESTORED}`, steps };
 }
 
-async function automate(run: ActiveRun, record: RecordLaunchStep): Promise<void> {
+async function automate(run: ActiveRun, record: RecordLaunchStep, signal: AbortSignal, launchDeadline?: number): Promise<void> {
   const { adapter } = run;
-  const submissionBaseline = run.finalResponseBaseline;
+  const assertLaunch = () => {
+    signal.throwIfAborted();
+    if (launchDeadline !== undefined && Date.now() >= launchDeadline) throw new Error('Provider setup timed out.');
+  };
+  assertLaunch();
   if (run.status === 'pending') await report('opening');
   if (run.status !== 'setting_mode') await report('awaiting_ready');
-  const preparation = await prepareLaunch(adapter, run.submittedQuery, run.abort.signal, record, {
+  assertLaunch();
+  const preparation = await prepareLaunch(adapter, run.submittedQuery, signal, record, {
     dryRun: false,
-    async reportPhase(status, grokExpert) { if (run.status !== status) await report(status, undefined, undefined, undefined, grokExpert); },
+    async reportPhase(status, grokExpert) {
+      assertLaunch();
+      if (grokExpert) run.submittedQuery = grokExpertQuery(run.submittedQuery);
+      if (run.status !== status) await report(status, undefined, undefined, undefined, grokExpert);
+    },
   });
   assertCurrent(run);
+  assertLaunch();
   if (!preparation.ready) {
     record({ stage: 'result', outcome: 'blocked' });
     if (preparation.status !== 'manual_required') return report(preparation.status, preparation.detail);
+    if (preparation.freshRunRequired) { requireFreshRun(run); return; }
     run.manualSetupRequired = true;
     beginMonitoring();
     reportEventually('manual_required', preparation.detail);
     return;
   }
   const { composer, submit } = preparation;
+  const page = classifyProviderPage(location.href, adapter.id);
+  if (page.kind === 'conversation') { requireFreshRun(run); return; }
+  if (page.kind !== 'entry') throw new Error('The provider tab moved away from the new chat.');
   const existingChatGptPlan = adapter.id === 'chatgpt' ? latestChatGptCard() : null;
   run.submissionAttempted = true;
   record({ stage: 'result', outcome: 'ready_to_send' });
   if (submit) submit.click();
   else submitWithEnter(composer);
+  await confirmSubmission(run, composer, existingChatGptPlan, record);
+}
+
+async function confirmSubmission(
+  run: ActiveRun, composer: HTMLElement, existingChatGptPlan: HTMLIFrameElement | null, record?: RecordLaunchStep,
+): Promise<void> {
+  const { adapter } = run;
+  if (run.submission === 'pending') {
+    reportEventually(run.status, undefined, undefined, 'submission_attempted');
+  }
   const submitted = await waitFor(() => {
     const chatgptPlan = adapter.id === 'chatgpt' ? latestChatGptCard() : null;
-    if (chatgptPlan && chatgptPlan !== existingChatGptPlan) return composer;
     const editor = composer.isConnected ? composer
       : findElement([...adapter.selectors.composer, ...adapter.selectors.composerFallback ?? []]);
     const text = editor ? currentText(editor) : '';
+    if (text.trim()) return null;
+    if (chatgptPlan && chatgptPlan !== existingChatGptPlan) return composer;
     const latestResponse = candidateResponseRoots(adapter).at(-1) ?? null;
     const streaming = findStreamingIndicator(adapter, latestResponse);
     const plan = adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
-    const responseStarted = isNewFinalResponse(latestResponse, submissionBaseline);
-    return !text.trim() && (isInteractiveProgressIndicator(streaming) || plan || responseStarted) ? composer : null;
-  }, adapter.id === 'chatgpt' ? 15000 : 5000);
+    const responseStarted = isNewFinalResponse(latestResponse, run.finalResponseBaseline);
+    return isInteractiveProgressIndicator(streaming) || plan || responseStarted ? composer : null;
+  }, adapter.id === 'chatgpt' ? 15000 : 5000, run.abort.signal);
   assertCurrent(run);
   beginMonitoring();
   if (!submitted) {
-    record({ stage: 'result', outcome: 'unconfirmed' });
-    reportEventually('manual_required', 'The query may not have sent. Check the provider tab.');
+    record?.({ stage: 'result', outcome: 'unconfirmed' });
+    if (!hasVerifiedSubmission(run) && classifyProviderPage(location.href, adapter.id).kind === 'conversation') requireFreshRun(run);
+    else reportEventually('manual_required', 'The query may not have sent. Check the provider tab.');
     return;
   }
-  observeConversation(run);
-  record({ stage: 'result', outcome: 'submitted' });
-  reportEventually('researching', undefined, Date.now());
+  record?.({ stage: 'result', outcome: 'submitted' });
+  await report('researching', undefined, Date.now(), 'submission_confirmed');
 }
 
 function normalizeResponseRoots(roots: readonly HTMLElement[]): HTMLElement[] {
@@ -866,7 +917,7 @@ async function currentResponseSnapshot(
 
 function observeConversation(run: ActiveRun): ProviderPageIdentity {
   const identity = classifyProviderPage(location.href, run.adapter.id);
-  if (!run.conversationKey && identity.kind === 'conversation') run.conversationKey = identity.key;
+  if (hasVerifiedSubmission(run) && !run.conversationKey && identity.kind === 'conversation') run.conversationKey = identity.key;
   return identity;
 }
 
@@ -970,12 +1021,22 @@ async function geminiArtifactReport(root: HTMLElement, signal: AbortSignal): Pro
   // An open panel shows only a title, so it can belong to an earlier report with the same one.
   const shared = Array.from(document.querySelectorAll<HTMLElement>(GEMINI_COMPLETED_CARD))
     .filter((item) => geminiCardTitle(item) === title).length > 1;
-  let opened = shared ? null : body();
+  const previous = body();
+  const previousText = previous?.textContent;
+  const previousPanel = previous?.closest<HTMLElement>('deep-research-immersive-panel');
+  let previousClosed = false;
+  const changedBody = () => {
+    if (previousPanel && (!previousPanel.isConnected || isEffectivelyHidden(previousPanel))) previousClosed = true;
+    const report = body();
+    return report && (previousClosed || report !== previous || report.textContent !== previousText) ? report : null;
+  };
+  let opened = shared ? null : previous;
   // The first click can close the panel of the report that is already open.
   for (let attempt = 0; attempt < (shared ? 2 : 1) && !opened; attempt += 1) {
     signal.throwIfAborted();
     card.click();
-    opened = shared ? await waitForSettled(body, (report) => report.textContent, 1000, 3000, signal) : await waitFor(body, 5000, signal);
+    opened = shared ? await waitForSettled(changedBody, (report) => report.textContent, 1000, 3000, signal) : await waitFor(body, 5000, signal);
+    if (!opened && body()) break;
   }
   signal.throwIfAborted();
   if (!opened) throw new Error('Gemini’s completed research report did not open.');
@@ -1154,6 +1215,7 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
     }
     const { id: provider } = capturingRun.adapter;
     const sourceWarnings: string[] = [];
+    const completedGeminiCard = provider === 'gemini' && Boolean(geminiCompletedCard(root));
     const reportRoot = await openReport(capturingRun.adapter, root, capturingRun.abort.signal).catch((error: unknown) => {
       assertCurrent(capturingRun);
       capturingRun.reportOpenFailures += 1;
@@ -1161,6 +1223,7 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
       sourceWarnings.push(`${capturingRun.adapter.label}’s full report did not open, so this is only its reply in the conversation.`);
       return root;
     });
+    const verifiedDom = reportRoot !== root || (completedGeminiCard && sourceWarnings.length > 0);
     assertCurrent(capturingRun);
     if (pageIdentity.kind === 'conversation' && !conversationKeysMatch(pageIdentity.key,
       normalizeConversationKey(location.href, capturingRun.adapter.id), capturingRun.adapter.id)) {
@@ -1229,7 +1292,7 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
         researchTrail,
         title,
         copyControlObserved,
-        ...(reportRoot === root ? {} : { domOnly: true }),
+        ...(verifiedDom ? { domOnly: true } : {}),
         ...(sourceWarnings.length ? { sourceWarnings } : {}),
       });
       applyProviderState(capturingRun, response?.providerState ?? {
@@ -1275,12 +1338,17 @@ function inspectPage(): void {
     reportEventually('interrupted', 'Provider tab navigated away.');
     return;
   }
-  if (active.captureInFlight || active.automation || isSetupProviderStatus(active.status)) return;
+  if (active.captureInFlight || active.automation || active.submission === 'fresh_run_required') return;
+  const pageIdentity = classifyProviderPage(location.href, adapter.id);
+  if (!hasVerifiedSubmission(active)) {
+    if (pageIdentity.kind === 'conversation') requireFreshRun(active);
+    return;
+  }
+  if (isSetupProviderStatus(active.status)) return;
   const now = Date.now();
   const researchTimeoutDue = active.researchTimedOutAt === undefined
     && active.status === 'researching' && active.submittedAt !== undefined
     && now - active.submittedAt >= RESEARCH_TIMEOUT_MS;
-  const pageIdentity = classifyProviderPage(location.href, adapter.id);
   const conversationWasBound = active.conversationKey !== undefined;
   if (active.conversationKey) {
     if (pageIdentity.kind === 'conversation'
@@ -1314,13 +1382,6 @@ function inspectPage(): void {
     return;
   }
   active.navigationReported = false;
-  if (adapter.id === 'chatgpt' && active.status === 'manual_required' && active.submittedAt === undefined
-    && pageIdentity.kind === 'conversation' && latestChatGptCard()) {
-    // The query was sent by hand after setup stopped, so the card belongs to this run.
-    active.submissionAttempted = true;
-    reportEventually('researching', undefined, now);
-    return;
-  }
 
   const candidateRoots = candidateResponseRoots(adapter);
   const finalRoots = completedResponseRootsForCandidates(adapter, candidateRoots);
@@ -1589,11 +1650,11 @@ function stopRun(run: ActiveRun): void {
   if (active === run) stopMonitoring();
 }
 
-function runAutomation(run: ActiveRun): Promise<void> {
+function runAutomation(run: ActiveRun, launchDeadline?: number): Promise<void> {
   // A repeated start waits for the setup in progress, so the provider's tab stays in front until it ends.
   if (!run.automation && !run.submissionAttempted && !run.manualSetupRequired && !run.stopped && !run.captureSent
     && isSetupProviderStatus(run.status)) {
-    run.automation = traceAutomation(run).finally(() => {
+    run.automation = traceAutomation(run, launchDeadline).finally(() => {
       run.automation = undefined;
       if (active === run) beginMonitoring();
     });
@@ -1601,26 +1662,53 @@ function runAutomation(run: ActiveRun): Promise<void> {
   return run.automation ?? Promise.resolve();
 }
 
-async function traceAutomation(run: ActiveRun): Promise<void> {
+async function traceAutomation(run: ActiveRun, launchDeadline?: number): Promise<void> {
   const { steps, record } = collectLaunchSteps();
+  const deadline = new AbortController();
+  const timer = launchDeadline === undefined ? undefined : setTimeout(() => deadline.abort(), Math.max(0, launchDeadline - Date.now()));
   record({ stage: 'attachment', outcome: 'found' });
-  try { await automate(run, record); }
+  try { await automate(run, record, AbortSignal.any([run.abort.signal, deadline.signal]), launchDeadline); }
   catch (error) {
-    record({ stage: 'result', outcome: run.abort.signal.aborted ? 'stopped' : 'failed' });
+    const timedOut = deadline.signal.aborted || (launchDeadline !== undefined && Date.now() >= launchDeadline);
+    record({ stage: 'result', outcome: run.abort.signal.aborted ? 'stopped' : timedOut ? 'timed_out' : 'failed' });
     if (active === run && !run.stopped && !(error instanceof ContentMessageError)) {
       run.manualSetupRequired = true;
-      reportEventually('manual_required', 'Automatic setup could not finish. Check the provider tab before sending.');
+      reportEventually('manual_required', timedOut ? 'Automatic setup timed out. Check the provider tab before sending.'
+        : 'Automatic setup could not finish. Check the provider tab before sending.');
     }
-    throw error;
+    if (!timedOut) throw error;
   }
   finally {
+    if (timer !== undefined) clearTimeout(timer);
     void sendContentMessage({ type: 'content:launch-trace', runId: run.id, provider: run.adapter.id, steps });
   }
 }
 
+function observeManualSend(event: MouseEvent | KeyboardEvent): void {
+  const run = active;
+  if (!event.isTrusted || !run || run.stopped || run.captureSent || run.automation
+    || run.status !== 'manual_required' || hasVerifiedSubmission(run) || run.submission === 'fresh_run_required'
+    || classifyProviderPage(location.href, run.adapter.id).kind !== 'entry' || !(event.target instanceof Node)) return;
+  const { selectors } = run.adapter;
+  const composer = findElement([...selectors.composer, ...selectors.composerFallback ?? []]);
+  if (!composer || !draftMatches(composer, run.submittedQuery)) return;
+  if (event instanceof KeyboardEvent) {
+    if (event.key !== 'Enter' || event.isComposing || event.repeat || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey
+      || !composer.contains(event.target)) return;
+  } else if (!findElement(selectors.submitButton)?.contains(event.target)) return;
+
+  const card = run.adapter.id === 'chatgpt' ? latestChatGptCard() : null;
+  run.submissionAttempted = true;
+  run.automation = confirmSubmission(run, composer, card).catch(() => undefined).finally(() => {
+    run.automation = undefined;
+    if (active === run) beginMonitoring();
+  });
+}
+
 async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>): Promise<void> {
+  if (event.launchDeadline !== undefined && Date.now() >= event.launchDeadline) return;
   if (active?.id === event.runId) {
-    if (active.captureSent) return;
+    if (active.captureSent || active.submission === 'fresh_run_required') return;
     if (active.stopped) {
       active = undefined;
     } else {
@@ -1637,7 +1725,7 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
       observeConversation(active);
       beginMonitoring();
       if (event.resumeOnly || active.submissionAttempted || active.manualSetupRequired) return;
-      await runAutomation(active);
+      await runAutomation(active, event.launchDeadline);
       return;
     }
   }
@@ -1649,14 +1737,15 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
   const streaming = findStreamingIndicator(adapter, latestExistingResponse);
   const plan = adapter.id === 'chatgpt' ? latestChatGptCard() : adapter.selectors.planApproval && findElement(adapter.selectors.planApproval);
   const setup = isSetupProviderStatus(event.status);
-  // Whatever this chat already holds belongs to the run, so only its new-chat page needs a baseline.
-  const chatAlreadyStarted = setup && !event.resumeOnly && classifyProviderPage(location.href, adapter.id).kind === 'conversation';
+  const submission = submissionState(event);
+  const verified = submission === 'confirmed' || submission === undefined;
+  const chatAlreadyStarted = !verified && classifyProviderPage(location.href, adapter.id).kind === 'conversation';
   const providerReportObserved = adapter.id === 'claude' ? isClaudeReportComplete(latestExistingResponse)
     : adapter.id === 'gemini' ? Boolean(geminiCompletedCard(latestExistingResponse))
     : adapter.id === 'grok' && isGrokReportComplete(latestExistingResponse);
-  const resumedSubmissionConfirmed = !setup && event.status === 'submitting'
+  const resumedSubmissionConfirmed = verified && event.status === 'submitting'
     && (Boolean(streaming) || Boolean(plan) || providerReportObserved);
-  const resumeExistingResponse = (!setup && event.status !== 'submitting') || resumedSubmissionConfirmed || chatAlreadyStarted;
+  const resumeExistingResponse = verified && ((!setup && event.status !== 'submitting') || resumedSubmissionConfirmed);
   const latestExistingIsCompleted = latestExistingResponse !== null && existingRoots.includes(latestExistingResponse);
   const run: ActiveRun = {
     id: event.runId, adapter,
@@ -1665,6 +1754,7 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
     completionDebounceMs: event.completionDebounceMs,
     status: event.status,
     submittedAt: event.submittedAt ?? (event.status === 'researching' ? Date.now() : undefined),
+    submission,
     researchTimedOutAt: event.researchTimedOutAt,
     conversationKey: normalizeConversationKey(event.conversationKey, adapter.id),
     captureSent: event.captureAccepted === true,
@@ -1673,17 +1763,22 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
       resumeExistingResponse && latestExistingIsCompleted ? [] : existingRoots,
     ),
     copyButtonBaseline: new Set(resumeExistingResponse ? [] : findAll(adapter.selectors.copyButton, document, HOVER_COPY_VISIBILITY)),
-    submissionAttempted: !setup,
+    submissionAttempted: !setup && verified,
     manualSetupRequired: false,
     timeoutActivity: { phase: 'hydrating' },
     planApproval: { guards: [] },
     navigationReported: false,
     reporter: new ProviderReporter((request, response) => {
-      applyProviderState(run, response?.providerState ?? {
+      const snapshot = response?.providerState ?? {
         status: request.status,
         submittedAt: request.submittedAt,
         researchTimedOutAt: request.status === 'researching' ? undefined : run.researchTimedOutAt,
-        conversationKey: request.conversationKey ?? run.conversationKey,
+        conversationKey: request.reason === 'fresh_run_required' ? undefined : request.conversationKey ?? run.conversationKey,
+      };
+      applyProviderState(run, {
+        ...snapshot,
+        submission: snapshot.submission ?? (request.reason === 'submission_confirmed' ? 'confirmed'
+          : request.reason === 'submission_attempted' ? 'attempted' : undefined),
       });
     }, (error) => {
       if (active !== run) return;
@@ -1694,12 +1789,10 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
   };
   active = run;
   observeConversation(run);
-  if (isTerminalProviderStatus(event.status)) { stopRun(run); return; }
+  if (isTerminalProviderStatus(event.status) || submission === 'fresh_run_required') { stopRun(run); return; }
   beginMonitoring();
   if (chatAlreadyStarted) {
-    run.manualSetupRequired = true;
-    if (run.status === 'pending') await report('opening');
-    reportEventually('manual_required', CHAT_ALREADY_STARTED);
+    requireFreshRun(run);
     return;
   }
   if (!setup || event.resumeOnly) {
@@ -1709,7 +1802,7 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
     }
     return;
   }
-  await runAutomation(run);
+  await runAutomation(run, event.launchDeadline);
 }
 
 export const providerContentTestHooks = {
@@ -1730,7 +1823,8 @@ export default defineContentScript({
         return checkLaunch(ADAPTERS[provider], invalidated.signal, message.useExistingDraft);
       }
       if (message.type === 'chatgpt:check-plan-owner' && provider === 'chatgpt') {
-        if (!active || active.id !== message.runId || active.stopped || active.captureSent || !active.submissionAttempted) return undefined;
+        if (!active || active.id !== message.runId || active.stopped || active.captureSent
+          || !active.submissionAttempted || !hasVerifiedSubmission(active)) return undefined;
         const page = observeConversation(active);
         if (page.kind !== 'conversation' || !conversationKeysMatch(active.conversationKey, page.key, provider)
           || !conversationKeysMatch(page.key, message.conversationKey, provider)) return undefined;
@@ -1780,6 +1874,8 @@ export default defineContentScript({
     // document would otherwise race it with an empty response.
     const listener = (message: BackgroundEvent) => message.type === 'chatgpt:read-plan-report' ? undefined : handleMessage(message);
     browser.runtime.onMessage.addListener(listener);
+    ctx?.addEventListener(document, 'click', observeManualSend, { capture: true });
+    ctx?.addEventListener(document, 'keydown', observeManualSend, { capture: true });
     ctx?.onInvalidated(() => {
       invalidated.abort();
       browser.runtime.onMessage.removeListener(listener);

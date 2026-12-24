@@ -375,7 +375,7 @@ describe('provider content-script recovery', () => {
     expect(captures()).toHaveLength(0);
   });
 
-  it('binds the current conversation before reporting an uncertain resumed submission', async () => {
+  it('requires a fresh run for a legacy submission with no verified conversation', async () => {
     storedStatus = 'submitting';
     await listener({
       type: 'content:start', runId: 'review-run', provider: 'chatgpt', query: 'Research topic', appendString: '',
@@ -383,7 +383,7 @@ describe('provider content-script recovery', () => {
     });
 
     expect(messages).toContainEqual(expect.objectContaining({
-      type: 'content:state', status: 'manual_required', conversationKey: 'https://chatgpt.com/c/review',
+      type: 'content:state', status: 'manual_required', reason: 'fresh_run_required', conversationKey: 'https://chatgpt.com/c/review',
     }));
   });
 
@@ -1297,7 +1297,7 @@ describe('ChatGPT research cards', () => {
     expect(tokens).toEqual([]);
   });
 
-  it('follows a query that was sent by hand after setup stopped', async () => {
+  it('does not adopt a research card after navigation without a verified Send', async () => {
     storedStatus = 'setting_mode';
     vi.stubGlobal('location', new URL('https://chatgpt.com/'));
     await listener({ type: 'content:start', runId: 'review-run', provider: 'chatgpt', query: 'Research topic', appendString: '',
@@ -1309,7 +1309,9 @@ describe('ChatGPT research cards', () => {
     vi.stubGlobal('location', new URL('https://chatgpt.com/c/review'));
     const tokens = addCard();
     await vi.advanceTimersByTimeAsync(3_000);
-    expect(storedStatus).toBe('researching');
-    await expect(checkOwner()).resolves.toBe(tokens[0]);
+    expect(storedStatus).toBe('manual_required');
+    expect(tokens).toEqual([]);
+    expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', reason: 'fresh_run_required' }));
+    await expect(checkOwner()).resolves.toBeUndefined();
   });
 });

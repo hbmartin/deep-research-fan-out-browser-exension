@@ -11,7 +11,7 @@ import { errorKind, readDiagnostics, trace, traceLaunch } from './diagnostics';
 import { createSaveQueue } from './save-queue';
 import { loadSettings } from './settings';
 import { normalizeResearchTrail } from './sources';
-import { canTransition, assertTransition, createDownloadFolder, createReportFolder, deriveRunStatus, isSetupProviderStatus, slugify } from './state';
+import { canTransition, assertTransition, createDownloadFolder, createReportFolder, deriveRunStatus, isSetupProviderStatus, slugify, submissionState } from './state';
 import { ATTENTION_PROVIDER_STATUSES, isTerminalProviderStatus, PROVIDERS, type Capture, type CaptureJob, type DomCitation, type ProviderId, type ProviderRun, type ProviderRunStatus, type Run } from './types';
 
 const ALARM_NAME = 'reconcile-runs';
@@ -125,9 +125,15 @@ function providerSnapshot(provider: ProviderRun): ProviderSnapshot {
   return {
     status: provider.status,
     submittedAt: provider.submittedAt,
+    submission: provider.submission,
     researchTimedOutAt: provider.researchTimedOutAt,
     conversationKey: normalizeConversationKey(provider.conversationKey, provider.provider),
   };
+}
+
+function submissionIsUnverified(provider: ProviderRun): boolean {
+  const submission = submissionState(provider);
+  return submission !== undefined && submission !== 'confirmed';
 }
 
 interface VerifiedContentPage {
@@ -320,7 +326,12 @@ async function injectContentScript(tabId: number, script: 'providers' | 'chatgpt
   else await browser.tabs.executeScript(tabId, allFrames ? { file, allFrames } : { file });
 }
 
-async function ensureContentReceiver(tabId: number, provider: ProviderId): Promise<void> {
+function assertLaunchTime(deadline?: number): void {
+  if (deadline !== undefined && Date.now() >= deadline) throw new Error('Provider setup kept the front tab for too long.');
+}
+
+async function ensureContentReceiver(tabId: number, provider: ProviderId, launchDeadline?: number): Promise<void> {
+  assertLaunchTime(launchDeadline);
   const attached = await sendTabEvent(tabId, { type: 'content:ping', provider }).then(
     (response) => (response as { ok?: unknown } | undefined)?.ok === true,
     (error: unknown) => {
@@ -330,6 +341,7 @@ async function ensureContentReceiver(tabId: number, provider: ProviderId): Promi
     },
   );
   if (attached) return;
+  assertLaunchTime(launchDeadline);
   await injectContentScript(tabId, 'providers');
   await new Promise((resolve) => setTimeout(resolve, 100));
 }
@@ -346,12 +358,13 @@ async function waitForProviderPage(tabId: number, provider: ProviderId): Promise
 }
 
 /** Returns whether the provider page accepted the start. */
-async function startContent(run: Run, provider: ProviderId, resumeOnly = false, awaitLaunch = false): Promise<boolean> {
+async function startContent(run: Run, provider: ProviderId, resumeOnly = false, launchDeadline?: number): Promise<boolean> {
   const providerRun = run.providerRuns[provider];
   if (!providerRun || isTerminalProviderStatus(providerRun.status)
+    || providerRun.submission === 'fresh_run_required'
     || providerRun.captureReviewPending || providerRun.captureRecoveryInProgress) return false;
   const id = captureId(run.id, provider);
-  if (!awaitLaunch && foregroundLaunches.has(id)) return false;
+  if (launchDeadline === undefined && foregroundLaunches.has(id)) return false;
   try {
     const settings = await loadSettings();
     const captureAccepted = Boolean(await getJob(id) || await getCapture(id));
@@ -364,14 +377,16 @@ async function startContent(run: Run, provider: ProviderId, resumeOnly = false, 
       geminiAutoApprove: settings.geminiAutoApprove,
       completionDebounceMs: settings.providers[provider].completionDebounceMs,
       resumeOnly,
-      ...(awaitLaunch ? { awaitLaunch: true } : {}),
+      ...(launchDeadline !== undefined ? { awaitLaunch: true, launchDeadline } : {}),
       status: providerRun.status,
       submittedAt: providerRun.submittedAt,
+      submission: providerRun.submission,
       researchTimedOutAt: providerRun.researchTimedOutAt,
       conversationKey: normalizeConversationKey(providerRun.conversationKey, provider),
       captureAccepted,
     } as const;
-    await ensureContentReceiver(providerRun.tabId, provider);
+    await ensureContentReceiver(providerRun.tabId, provider, launchDeadline);
+    assertLaunchTime(launchDeadline);
     return (await sendTabEvent(providerRun.tabId, event) as { ok?: unknown } | undefined)?.ok === true;
   } catch {
     // The alarm sweep retries both storage reads and content-script startup.
@@ -395,13 +410,22 @@ async function launchInForeground(run: Run, provider: ProviderId): Promise<void>
       const current = await getRun(run.id);
       const pending = current?.providerRuns[provider];
       if (!current || !pending || !isSetupProviderStatus(pending.status)) return;
-      await withTabInFront(pending.tabId, run.windowId, () => withTimeout((async () => {
-        const { url } = await waitForProviderPage(pending.tabId, provider);
-        if (isProviderUrl(url, provider)) await startContent(current, provider, false, true);
-        // Setup is requested again when the page loads, so do not hold the front tab for it.
-        else await traceLaunch(run.id, provider, false, [{ stage: 'attachment',
-          outcome: isProviderAuthenticationUrl(url, provider) ? 'login_required' : 'unavailable' }]);
-      })(), FOREGROUND_LAUNCH_TIMEOUT_MS, 'Provider setup kept the front tab for too long.'));
+      await withTabInFront(pending.tabId, run.windowId, () => {
+        const deadline = Date.now() + FOREGROUND_LAUNCH_TIMEOUT_MS;
+        const setup = async () => {
+          const { url, status } = await waitForProviderPage(pending.tabId, provider);
+          assertLaunchTime(deadline);
+          if (status !== 'loading' && isProviderUrl(url, provider)) {
+            const latest = await getRun(run.id);
+            const providerRun = latest?.providerRuns[provider];
+            if (latest && providerRun && isSetupProviderStatus(providerRun.status)) await startContent(latest, provider, false, deadline);
+            return;
+          }
+          await traceLaunch(run.id, provider, false, [{ stage: 'attachment',
+            outcome: isProviderAuthenticationUrl(url, provider) ? 'login_required' : 'unavailable' }]);
+        };
+        return withTimeout(setup(), FOREGROUND_LAUNCH_TIMEOUT_MS, 'Provider setup kept the front tab for too long.');
+      });
     });
   } catch (error) {
     trace('request.failure', { runId: run.id, provider }, error);
@@ -430,7 +454,7 @@ async function runLaunchCheck(provider: ProviderId, useExistingDraft: boolean): 
     if (isProviderAuthenticationUrl(current.url, provider)) {
       steps.push({ stage: 'attachment', outcome: 'login_required' });
       result = { ready: false, detail: `Sign in to ${ADAPTERS[provider].label} and run a new check.` };
-    } else if (classifyProviderPage(current.url ?? '', provider).kind !== 'entry') {
+    } else if (current.status === 'loading' || classifyProviderPage(current.url ?? '', provider).kind !== 'entry') {
       steps.push({ stage: 'attachment', outcome: 'unavailable' });
       result = { ready: false, detail: 'The test tab did not reach a new provider chat.' };
     } else {
@@ -480,6 +504,7 @@ async function createRun(queryInput: string, requestedWindowId?: number): Promis
       provider,
       tabId,
       status: 'opening',
+      submission: 'pending',
       submittedQuery: composeQuery(query, appendString),
       appendString,
       startedAt: now,
@@ -538,6 +563,23 @@ async function mutateProvider(
         ? 'detached'
         : 'normal';
     const verifiedPage = verifyContentPage(providerRun, sender ?? {}, conversationKey, navigationMode);
+    const previousSubmission = submissionState(providerRun);
+    providerRun.submission ??= previousSubmission;
+    if (reason === 'fresh_run_required' && status === 'manual_required' && verifiedPage.kind === 'conversation'
+      && previousSubmission !== 'confirmed' && providerRun.submittedAt === undefined) {
+      providerRun.submission = 'fresh_run_required';
+      providerRun.conversationKey = undefined;
+    } else if (previousSubmission === 'fresh_run_required' && status !== 'interrupted') {
+      throw new CoordinatorRequestError('Start a fresh run to submit this query.', 'invalid_transition', providerSnapshot(providerRun));
+    } else if (reason === 'submission_attempted' && sender?.frameId === 0 && (status === 'submitting' || status === 'manual_required')
+      && previousSubmission === 'pending') {
+      providerRun.submission = 'attempted';
+    } else if (reason === 'submission_confirmed' && sender?.frameId === 0 && status === 'researching' && previousSubmission === 'attempted') {
+      providerRun.submission = 'confirmed';
+    }
+    if (submissionIsUnverified(providerRun) && (status === 'researching' || status === 'awaiting_user')) {
+      throw new CoordinatorRequestError('Provider submission has not been verified.', 'invalid_transition', providerSnapshot(providerRun));
+    }
     if ((status === 'opening' || status === 'awaiting_ready' || status === 'setting_mode') && providerRun.status === 'manual_required'
       && (providerRun.detachedSetupStatus === undefined || providerRun.submittedAt !== undefined)) {
       throw new CoordinatorRequestError('Setup can resume only after a recorded pre-submission redirect.', 'invalid_transition', providerSnapshot(providerRun));
@@ -545,14 +587,17 @@ async function mutateProvider(
     validateProviderTransition(providerRun, status);
     const previousConversationKey = normalizeConversationKey(providerRun.conversationKey, provider);
     const previouslyDetached = providerRun.detachedAt !== undefined;
-    const conversationBound = providerRun.conversationKey === undefined && verifiedPage.conversationKey !== undefined;
-    if (verifiedPage.kind !== 'interrupted' && verifiedPage.kind !== 'detached') {
+    const mayBind = !submissionIsUnverified(providerRun) && verifiedPage.kind === 'conversation';
+    const conversationBound = mayBind && providerRun.conversationKey === undefined;
+    if (mayBind) {
       providerRun.conversationKey = verifiedPage.conversationKey ?? previousConversationKey;
     }
     const timeout = reason === 'research_timeout' && status === 'manual_required';
-    const query = provider === 'grok' && status === 'submitting'
-      ? composeQuery(storedRun.query, providerRun.appendString) : providerRun.submittedQuery;
-    const submittedQuery = provider === 'grok' && status === 'submitting' && grokExpert === true ? grokExpertQuery(query) : query;
+    let submittedQuery = providerRun.submittedQuery;
+    if (provider === 'grok' && status === 'submitting' && reason !== 'submission_attempted') {
+      const query = composeQuery(storedRun.query, providerRun.appendString);
+      submittedQuery = grokExpert === true ? grokExpertQuery(query) : query;
+    }
     const changed = providerRun.status !== status || providerRun.statusDetail !== detail || providerRun.submittedQuery !== submittedQuery;
     providerRun.submittedQuery = submittedQuery;
     const firstTimeout = timeout && providerRun.researchTimedOutAt === undefined;
@@ -575,7 +620,7 @@ async function mutateProvider(
     if (firstTimeout) providerRun.researchTimedOutAt = Date.now();
     if (isTerminalProviderStatus(status)) providerRun.completedAt ??= Date.now();
     storedRun.status = deriveRunStatus(storedRun);
-    return timeout ? firstTimeout : changed || refreshedResearchInterval || conversationBound
+    return timeout ? firstTimeout : changed || refreshedResearchInterval || conversationBound || previousSubmission !== providerRun.submission
       || previouslyDetached !== (providerRun.detachedAt !== undefined);
   });
   // The state is durable. UI side effects must not invalidate its acknowledgement.
@@ -952,8 +997,7 @@ async function persistCaptureJob(
   signal: AbortSignal,
 ): Promise<Capture> {
   const rawMarkdown = copied?.text || job.domMarkdown;
-  const shortDomBacked = Boolean(job.copyControlObserved && job.domMarkdown.trim());
-  if (!rawMarkdown.trim() || (rawMarkdown.trim().length < 40 && !shortDomBacked)) {
+  if (!isUsableCaptureJobReport(job, rawMarkdown)) {
     throw new Error('Clipboard and DOM capture did not contain a usable report.');
   }
   let normalizedMarkdown = rawMarkdown;
@@ -1499,6 +1543,9 @@ async function queueCapture(
         const provider = storedRun.providerRuns[request.provider];
         if (!provider) throw new CoordinatorRequestError('Provider run not found for capture.', 'run_not_found');
         const verifiedPage = verifyContentPage(provider, sender, request.conversationKey);
+        if (submissionIsUnverified(provider) && !existingJob) {
+          throw new CoordinatorRequestError('Provider submission has not been verified.', 'invalid_transition', providerSnapshot(provider));
+        }
         validateProviderTransition(provider, 'capturing');
         const existingConversationKey = normalizeConversationKey(existingJob?.conversationKey, request.provider);
         if (existingConversationKey && (!verifiedPage.conversationKey
@@ -1897,6 +1944,8 @@ async function resolveChatGptCard(sender: Browser.runtime.MessageSender) {
   const run = (await listRuns()).find((item) => item.browserSessionId === sessionId && item.providerRuns.chatgpt?.tabId === tabId);
   const provider = run?.providerRuns.chatgpt;
   if (!run || !provider || isTerminalProviderStatus(provider.status)) return 'denied';
+  if (provider.submission === 'fresh_run_required') return 'denied';
+  if (submissionIsUnverified(provider)) return 'waiting';
   const page = classifyProviderPage(sender.tab?.url ?? '', 'chatgpt');
   if (page.kind !== 'conversation' || (sender.documentLifecycle && sender.documentLifecycle !== 'active')
     || (provider.conversationKey && !conversationKeysMatch(provider.conversationKey, page.key, 'chatgpt'))) return 'waiting';
@@ -1922,7 +1971,7 @@ async function authorizeChatGptPlanStart(sender: Browser.runtime.MessageSender):
   const { value } = await mutateStoredRun<'start' | 'waiting' | 'denied'>(run.id, (current) => {
     const provider = current.providerRuns.chatgpt;
     if (!provider || provider.tabId !== tabId || provider.chatgptPlanStartAuthorized || isTerminalProviderStatus(provider.status)) return 'denied';
-    if (provider.detachedAt !== undefined || !['submitting', 'researching', 'awaiting_user'].includes(provider.status)
+    if (submissionIsUnverified(provider) || provider.detachedAt !== undefined || !['submitting', 'researching', 'awaiting_user'].includes(provider.status)
       || (provider.conversationKey && !conversationKeysMatch(provider.conversationKey, conversationKey, 'chatgpt'))) return 'waiting';
     provider.conversationKey = conversationKey;
     provider.chatgptPlanStartAuthorized = true;
