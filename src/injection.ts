@@ -44,14 +44,16 @@ export interface InjectionOptions {
   strategy?: 'native-first';
   /** Firefox keeps inserted line breaks in one paragraph, so each line needs its own command. */
   splitLines?: boolean;
+  signal?: AbortSignal;
 }
 
 export async function injectQuery(
   element: HTMLElement,
   text: string,
   record?: (method: InsertionMethod, outcome: DraftOutcome) => void,
-  { strategy, splitLines = false }: InjectionOptions = {},
+  { strategy, splitLines = false, signal }: InjectionOptions = {},
 ): Promise<boolean> {
+  signal?.throwIfAborted();
   if (!element.isConnected) {
     record?.('selection', 'unavailable');
     return false;
@@ -94,6 +96,7 @@ export async function injectQuery(
   };
   if (strategy === 'native-first') {
     const inserted = await insertNative();
+    signal?.throwIfAborted();
     if (inserted === 'matched') return true;
     // The site's paste handler can append even when the DOM range selects the draft.
     if (inserted !== 'unchanged' || normalized(original) || !selectComposer(element)) return false;
@@ -101,6 +104,7 @@ export async function injectQuery(
     // An editor that tracks its own selection pastes at its caret, so empty it before pasting.
     document.execCommand?.('delete');
     await waitForDraft(element, () => !normalized(currentText(element)));
+    signal?.throwIfAborted();
     if (!element.isConnected || normalized(currentText(element)) || !selectComposer(element)) {
       record?.('selection', element.isConnected ? 'changed' : 'unavailable');
       return false;
@@ -112,6 +116,7 @@ export async function injectQuery(
   const pasteHandled = Boolean(event && !element.dispatchEvent(event));
   await Promise.resolve();
   if (pasteHandled && outcome() === 'unchanged') await waitForDraft(element, () => outcome() !== 'unchanged');
+  signal?.throwIfAborted();
   const pasted = outcome();
   record?.('paste', !event ? 'unavailable' : pasteHandled && pasted === 'unchanged' ? 'handled' : pasted);
   if (pasted === 'matched') return true;

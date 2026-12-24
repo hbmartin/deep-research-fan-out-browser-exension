@@ -2247,6 +2247,24 @@ describe('coordinator run guards', () => {
     expect(await getCapture(`${stored.id}:chatgpt`)).toMatchObject({ rawMarkdown: 'OK', captureMethod: 'dom_only' });
   });
 
+  it('saves a short verified Gemini fallback with its warning after the tab leaves', async () => {
+    const gemini = { ...provider('gemini', 9201, 'capturing'), submission: 'confirmed' as const };
+    const stored = run({ gemini });
+    const markdown = 'Your report is ready.\n\nShared title';
+    const warning = 'Gemini’s full report did not open.';
+    await putRun(stored);
+    await putJob({
+      id: `${stored.id}:gemini`, runId: stored.id, provider: 'gemini', tabId: gemini.tabId,
+      state: 'queued', createdAt: Date.now(), attempts: MAX_CAPTURE_ATTEMPTS, tabUnavailable: true,
+      domMarkdown: markdown, domCitations: [], domOnly: true, copyControlObserved: false, sourceWarnings: [warning],
+    });
+    await coordinatorTestHooks.processCaptureQueue();
+    const saved = (await getRun(stored.id))?.providerRuns.gemini;
+    expect(saved).toMatchObject({ status: 'complete', degraded: true });
+    expect(await getCapture(saved?.captureId)).toMatchObject({ rawMarkdown: markdown, sourceWarnings: [warning] });
+    expect(platform.downloadText).toHaveBeenCalledWith(`${stored.downloadFolder}/gemini.md`, expect.stringContaining(warning));
+  });
+
   it('treats a durable report as complete despite a late timeout or navigation attention state', async () => {
     const stored = run({ chatgpt: provider('chatgpt', 9101, 'manual_required') }, 'needs_attention');
     const id = `${stored.id}:chatgpt`;
@@ -3703,26 +3721,25 @@ describe('durable acceptance and state recovery regressions', () => {
     expect((await getRun(stored.id))?.providerRuns.chatgpt?.conversationKey)
       .toBe('https://chatgpt.com/c/bound');
   });
-  it('binds an unbound resumed submission from the sender conversation when the report omitted its key', async () => {
+  it('does not bind an unverified legacy submission to the sender conversation', async () => {
     const stored = run({chatgpt:provider('chatgpt',1,'submitting')});
     await putRun(stored);
 
     await expect(coordinatorTestHooks.handleRequest({
       type:'content:state',runId:stored.id,provider:'chatgpt',status:'manual_required',
-      detail:'Submission could not be confirmed.',
+      reason:'fresh_run_required',detail:'Start a fresh run.',
     },contentSender(1, 'https://chatgpt.com/c/bound'))).resolves.toMatchObject({
-      ok:true,providerState:{status:'manual_required',conversationKey:'https://chatgpt.com/c/bound'},
+      ok:true,providerState:{status:'manual_required',submission:'fresh_run_required',conversationKey:undefined},
     });
-    expect((await getRun(stored.id))?.providerRuns.chatgpt?.conversationKey)
-      .toBe('https://chatgpt.com/c/bound');
+    expect((await getRun(stored.id))?.providerRuns.chatgpt?.conversationKey).toBeUndefined();
   });
   it('uses the verified tab conversation when a same-document provider sender still has its entry URL', async () => {
-    const stored = run({claude:provider('claude',1,'submitting')});
+    const stored = run({claude:{...provider('claude',1,'submitting'),submission:'attempted'}});
     await putRun(stored);
     const sender = contentSender(1, 'https://claude.ai/new');
     sender.frameId = 0;
     sender.tab!.url = 'https://claude.ai/chat/current';
-    const message = { type: 'content:state', runId: stored.id, provider: 'claude', status: 'researching' } as const;
+    const message = { type: 'content:state', runId: stored.id, provider: 'claude', status: 'researching', reason: 'submission_confirmed' } as const;
     await expect(coordinatorTestHooks.handleRequest({ ...message, conversationKey: 'https://claude.ai/chat/other' }, sender))
       .resolves.toMatchObject({ ok: false, code: 'conversation_mismatch' });
     await expect(coordinatorTestHooks.handleRequest({ ...message, conversationKey: 'https://claude.ai/chat/current' }, sender))
@@ -4057,10 +4074,33 @@ describe('front tab turns', () => {
     await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
   });
 
-  it('leaves a page that never arrives until it loads', async () => {
+  it('does not start content when the provider ping finishes after the foreground deadline', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 704, 'opening'), claude: provider('claude', 705, 'opening') });
+    await putRun(stored);
+    let finishPing: ((value: unknown) => void) | undefined;
+    platform.sendTabEvent.mockImplementation(async (tabId, event) => {
+      if (tabId === 704 && (event as { type: string }).type === 'content:ping') {
+        return new Promise((resolve) => { finishPing = resolve; });
+      }
+      return { ok: true };
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const first = coordinatorTestHooks.launchInForeground(stored, 'chatgpt');
+    const second = coordinatorTestHooks.launchInForeground(stored, 'claude');
+    await vi.waitFor(() => expect(finishPing).toBeDefined());
+    await vi.advanceTimersByTimeAsync(46_000);
+    await Promise.all([first, second]);
+    finishPing?.({ ok: true });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(started()).toEqual([705]);
+    vi.useRealTimers();
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+
+  it.each(['', ADAPTERS.chatgpt.entryUrl])('leaves a page while its URL is %j and its status is loading', async (url) => {
     const stored = run({ chatgpt: provider('chatgpt', 710, 'opening') });
     await putRun(stored);
-    tabsGet.mockResolvedValue({ id: 710, status: 'loading', url: '' } as Browser.tabs.Tab);
+    tabsGet.mockResolvedValue({ id: 710, status: 'loading', url } as Browser.tabs.Tab);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const launch = coordinatorTestHooks.launchInForeground(stored, 'chatgpt');
     await vi.waitFor(() => expect(tabsGet).toHaveBeenCalled());
@@ -4138,9 +4178,25 @@ describe('ChatGPT research cards', () => {
     tabsGet.mockImplementation(async (id) => ({ id, url: chat, title: 'Commuting' }) as Browser.tabs.Tab);
   });
 
-  it('starts and saves only the latest card of the run', async () => {
-    const stored = run({ chatgpt: provider('chatgpt', 801, 'submitting') });
+  it('starts and saves only the latest card after verifying submission', async () => {
+    const stored = run({ chatgpt: { ...provider('chatgpt', 801, 'submitting'), submission: 'pending' } });
     await putRun(stored);
+    const reportState = (status: 'submitting' | 'researching', reason: 'submission_attempted' | 'submission_confirmed') => (
+      coordinatorTestHooks.handleRequest({
+        type: 'content:state', runId: stored.id, provider: 'chatgpt', status, reason,
+        ...(status === 'researching' ? { conversationKey: chat } : {}),
+      }, { ...contentSender(801, status === 'researching' ? chat : ADAPTERS.chatgpt.entryUrl), frameId: 0 })
+    );
+    await expect(reportState('researching', 'submission_confirmed')).resolves.toMatchObject({ ok: false, code: 'invalid_transition' });
+    await expect(reportState('submitting', 'submission_attempted')).resolves.toMatchObject({ providerState: { submission: 'attempted' } });
+    await expect(ask('chatgpt:check-plan-start', cardSender(801))).resolves.toBe('waiting');
+    await expect(ask('chatgpt:check-plan-report', cardSender(801))).resolves.toBe('waiting');
+    await expect(reportState('researching', 'submission_confirmed'))
+      .resolves.toMatchObject({ providerState: { submission: 'confirmed', conversationKey: chat } });
+    await coordinatorTestHooks.handleRequest({ type: 'content:hello', provider: 'chatgpt', url: chat }, contentSender(801, chat));
+    await vi.waitFor(() => expect(platform.sendTabEvent).toHaveBeenCalledWith(801, expect.objectContaining({
+      type: 'content:start', resumeOnly: true, submission: 'confirmed', conversationKey: chat,
+    })));
     await expect(ask('chatgpt:check-plan-start', cardSender(801, 9))).resolves.toBe('waiting');
     await expect(ask('chatgpt:check-plan-start', cardSender(801))).resolves.toBe('start');
     await expect(ask('chatgpt:check-plan-start', cardSender(801))).resolves.toBe('denied');
@@ -4154,6 +4210,28 @@ describe('ChatGPT research cards', () => {
     const saved = (await getRun(stored.id))!.providerRuns.chatgpt!;
     expect(saved).toMatchObject({ status: 'complete', degraded: true });
     expect(await getCapture(saved.captureId)).toMatchObject({ captureMethod: 'dom_only', verifiedDom: true, sourceWarnings: ['One source is missing.'] });
+  });
+
+  it('keeps an unrelated chat out of the run after a reload and a sweep', async () => {
+    const stored = run({ chatgpt: { ...provider('chatgpt', 809, 'opening'), submission: 'pending' } });
+    await putRun(stored);
+    const sender = { ...contentSender(809, chat), frameId: 0 };
+    await expect(coordinatorTestHooks.handleRequest({
+      type: 'content:state', runId: stored.id, provider: 'chatgpt', status: 'manual_required',
+      reason: 'fresh_run_required', detail: 'Start a fresh run.', conversationKey: chat,
+    }, sender)).resolves.toMatchObject({ providerState: { status: 'manual_required', submission: 'fresh_run_required' } });
+    await coordinatorTestHooks.handleRequest({ type: 'content:hello', provider: 'chatgpt', url: chat }, sender);
+    await coordinatorTestHooks.reconcileRuns();
+    expect(platform.sendTabEvent).not.toHaveBeenCalledWith(809, expect.objectContaining({ type: 'content:start' }));
+    expect((await getRun(stored.id))?.providerRuns.chatgpt).toMatchObject({
+      status: 'manual_required', statusDetail: 'Start a fresh run.', conversationKey: undefined,
+    });
+    await expect(ask('chatgpt:check-plan-start', cardSender(809))).resolves.toBe('denied');
+    await expect(coordinatorTestHooks.handleRequest({
+      type: 'content:capture', provider: 'chatgpt', runId: stored.id, conversationKey: chat,
+      domMarkdown: report.domMarkdown, domCitations: [],
+    }, sender)).resolves.toMatchObject({ ok: false, code: 'invalid_transition' });
+    expect(await getJob(`${stored.id}:chatgpt`)).toBeUndefined();
   });
 
   it('does not call a complete report from the card degraded', async () => {

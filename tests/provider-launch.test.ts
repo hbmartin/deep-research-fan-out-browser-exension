@@ -304,7 +304,7 @@ describe('provider launch', () => {
     expect(send.mock.results[0]?.value).toBe(query);
   });
 
-  it('monitors a chat that already started instead of sending into it', async () => {
+  it('requires a fresh run when the tab already shows an unrelated answer', async () => {
     const { composer, send } = page(`<button aria-label="Research mode" aria-pressed="true" style="position:fixed"></button>
       <div data-testid="assistant-message" data-is-streaming="false" style="position:fixed">
         <p>A finished answer that was already in this chat when setup reached the tab, with enough text to count as a report.</p>
@@ -313,8 +313,10 @@ describe('provider launch', () => {
     await launch('claude', 'https://claude.ai/chat/already-started');
     expect(send).not.toHaveBeenCalled();
     expect(composer.innerText).toBe('');
-    expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', detail: expect.stringContaining('already started') }));
-    expect(messages).toContainEqual(expect.objectContaining({ type: 'content:capture', domMarkdown: expect.stringContaining('A finished answer') }));
+    expect(messages).toContainEqual(expect.objectContaining({
+      status: 'manual_required', reason: 'fresh_run_required', detail: expect.stringContaining('Start a fresh run'),
+    }));
+    expect(messages).not.toContainEqual(expect.objectContaining({ type: 'content:capture' }));
   });
 
   it('does not send when the tab opens a chat during setup', async () => {
@@ -344,6 +346,49 @@ describe('provider launch', () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(released).toBe(true);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves Send alone after the foreground deadline', async () => {
+    const { send } = page('<button aria-label="Research mode" aria-pressed="true" style="position:fixed"></button>', 'claude');
+    const button = document.querySelector<HTMLButtonElement>('#send')!;
+    button.disabled = true;
+    setTimeout(() => { button.disabled = false; }, 5500);
+    await attach(ADAPTERS.claude.entryUrl);
+    const result = listener({
+      type: 'content:start', runId: 'launch-run', provider: 'claude', query, appendString: '', awaitLaunch: true,
+      geminiAutoApprove: true, completionDebounceMs: 3000, resumeOnly: false, status: 'setting_mode',
+      launchDeadline: Date.now() + 5000,
+    });
+    await vi.advanceTimersByTimeAsync(8000);
+    await result;
+    expect(send).not.toHaveBeenCalled();
+    expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', detail: expect.stringContaining('timed out') }));
+  });
+
+  it('preserves text typed after a ChatGPT setup check inserts its sample', async () => {
+    const typed = 'An updated user draft';
+    const { composer, send } = page('<button id="tools" aria-label="Add files and more" style="position:fixed"></button>', 'chatgpt');
+    const insert = vi.fn((name: string, _show: boolean, text: string) => {
+      if (name !== 'insertText') return false;
+      composer.innerText = text;
+      return true;
+    });
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: insert });
+    try {
+      document.querySelector('#tools')!.addEventListener('click', () => {
+        composer.innerText = typed;
+        document.body.insertAdjacentHTML('beforeend', '<span data-testid="deep-research-pill" style="position:fixed"></span>');
+      });
+      await attach(ADAPTERS.chatgpt.entryUrl);
+      const result = listener({ type: 'content:check-launch', provider: 'chatgpt' });
+      await vi.advanceTimersByTimeAsync(5000);
+      await expect(result).resolves.toMatchObject({ ready: false, detail: expect.stringContaining('draft changed') });
+      expect(composer.innerText).toBe(typed);
+      expect(insert).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(document, 'execCommand');
+    }
   });
 
   it.each(['claude', 'grok'] as const)('recognizes longer %s Stop labels but not reading aloud', (provider) => {

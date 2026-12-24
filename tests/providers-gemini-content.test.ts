@@ -519,16 +519,32 @@ describe('Gemini report panel', () => {
   };
   const link = '<a href="https://example.com/used">Used study</a>';
 
-  it('opens the latest of two cards that share a title', async () => {
+  it.each(['manual export', 'automatic capture'])('waits for the latest same-title card during %s', async (path) => {
     document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
     panel('Findings of the older report.', link);
     document.querySelector('#second')!.addEventListener('click', () => {
-      setTimeout(() => panel('Findings of the latest report.', link), 400);
+      setTimeout(() => panel('Findings of the latest report.', link), 1500);
     });
-    const response = listener({ type: 'capture:dom-current', provider: 'gemini' });
-    await vi.advanceTimersByTimeAsync(5_000);
-    await expect(response).resolves.toMatchObject({
+    const response = path === 'manual export' ? listener({ type: 'capture:dom-current', provider: 'gemini' }) : undefined;
+    if (!response) await start('researching', false, Date.now());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(response ? await response : captures()[0]).toMatchObject({
       domMarkdown: expect.stringContaining('Findings of the latest report.'), domCitations: [{ url: 'https://example.com/used' }],
+    });
+  });
+
+  it('delivers a short verified fallback when the completed card never opens', async () => {
+    document.body.innerHTML = answerWithCard('only');
+    const click = vi.fn();
+    document.querySelector('#only')!.addEventListener('click', click);
+    await start('researching', false, Date.now());
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(click).toHaveBeenCalledTimes(3);
+    expect(captures()).toHaveLength(1);
+    expect(captures()[0]).toMatchObject({
+      domOnly: true, copyControlObserved: false,
+      domMarkdown: expect.stringContaining('Your report is ready.'),
+      sourceWarnings: [expect.stringContaining('full report did not open')],
     });
   });
 

@@ -20,6 +20,7 @@ export type ProviderRunStatus =
   | 'failed';
 
 export type RunStatus = 'active' | 'needs_attention' | 'finalizing' | 'complete';
+export type ProviderSubmission = 'pending' | 'attempted' | 'confirmed' | 'fresh_run_required';
 export type CaptureMethod = 'copy+dom' | 'copy_only' | 'dom_only';
 export type ArtifactSaveDestination = 'directory' | 'downloads';
 export type ArtifactSaveFallbackReason = 'permission_required' | 'directory_unavailable' | 'write_failed';
@@ -188,6 +189,8 @@ export interface ProviderRun {
   appendString: string;
   startedAt?: number;
   submittedAt?: number;
+  /** New runs track submission separately from the current tab URL and setup phase. */
+  submission?: ProviderSubmission;
   researchTimedOutAt?: number;
   conversationKey?: string;
   chatgptPlanStartAuthorized?: boolean;

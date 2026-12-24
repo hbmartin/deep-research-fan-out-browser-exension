@@ -8,6 +8,8 @@ import type { DomCitation } from '@/src/types';
 const REPORT_PAGE = '[class^="_reportPage_"], [class*=" _reportPage_"]';
 const INLINE_CITATION = 'sup[data-citation-index][data-citation-interactive="true"]';
 const CITATION_ATTEMPTS = 3;
+const REPORT_READ_TIMEOUT_MS = 16_000;
+const REPORT_QUIET_MS = 1000;
 
 function reportIsComplete(main?: HTMLElement): main is HTMLElement {
   return Boolean(main && /^Research completed\b/i.test(main.innerText.trim())
@@ -20,20 +22,21 @@ function reportSourcesTab(main: HTMLElement): HTMLButtonElement | undefined {
 }
 
 /** Reads what the report's Sources panel offers. Some numbers can stay without a source. */
-async function readNumberedCitations(main: HTMLElement, indexes: Set<string>) {
+async function readNumberedCitations(main: HTMLElement, indexes: Set<string>, deadline: number) {
   const sources = new Map<string, { url: string; title?: string }>();
-  for (let attempt = 0; attempt < CITATION_ATTEMPTS && sources.size < indexes.size && main.isConnected; attempt += 1) {
-    await readSourcesPanel(main, indexes, sources);
+  for (let attempt = 0; attempt < CITATION_ATTEMPTS && sources.size < indexes.size && main.isConnected && Date.now() < deadline; attempt += 1) {
+    await readSourcesPanel(main, indexes, sources, Math.min(deadline, Date.now() + 2200));
   }
   return sources;
 }
 
-async function readSourcesPanel(main: HTMLElement, indexes: Set<string>, sources: Map<string, { url: string; title?: string }>): Promise<void> {
+async function readSourcesPanel(
+  main: HTMLElement, indexes: Set<string>, sources: Map<string, { url: string; title?: string }>, deadline: number,
+): Promise<void> {
   if (!reportSourcesTab(main)) {
     [...main.querySelectorAll<HTMLButtonElement>('button[aria-label="Sources and activity"]')]
       .find((button) => isVisible(button))?.click();
   }
-  const deadline = Date.now() + 2200;
   let selectedTab: HTMLButtonElement | undefined;
   while (main.isConnected) {
     const tab = reportSourcesTab(main);
@@ -51,23 +54,47 @@ async function readSourcesPanel(main: HTMLElement, indexes: Set<string>, sources
       }
     }
     if (sources.size === indexes.size || Date.now() >= deadline) return;
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, Math.min(100, deadline - Date.now())));
   }
 }
 
-async function readChatGptCompletedReport(main: HTMLElement) {
-  if (!reportIsComplete(main)) return;
+function readReportVersion(main: HTMLElement) {
+  if (!main.isConnected || !reportIsComplete(main)) return;
   const pages = Array.from(main.querySelectorAll<HTMLElement>(REPORT_PAGE))
     .filter((page) => isVisible(page) && !page.parentElement?.closest(REPORT_PAGE));
   const heading = pages[0]?.querySelector('h1');
   const title = heading && isVisible(heading) ? normalizeVisibleText(heading.innerText) : '';
   if (!title || !pages.some((page) => Array.from(page.querySelectorAll('p')).some((paragraph) => isVisible(paragraph) && paragraph.innerText.trim()))) return;
 
-  const indexes = new Set(pages.flatMap((page) => [...page.querySelectorAll(INLINE_CITATION)]
-    .map((marker) => marker.getAttribute('data-citation-index')!)));
-  const numbered = await readNumberedCitations(main, indexes);
-  if (!main.isConnected || pages.some((page) => !page.isConnected)) return;
   const snapshots = pages.map(createResponseSnapshot);
+  const indexes = new Set(snapshots.flatMap(({ content }) => [...content.querySelectorAll(INLINE_CITATION)]
+    .map((marker) => marker.getAttribute('data-citation-index')!)));
+  return { title, snapshots, indexes, signature: JSON.stringify([title, ...snapshots.map(({ content }) => content.innerHTML)]) };
+}
+
+/** Recheck the body after opening Sources, which can change the report while links are loading. */
+async function readChatGptCompletedReport(main: HTMLElement) {
+  const deadline = Date.now() + REPORT_READ_TIMEOUT_MS;
+  let version = readReportVersion(main);
+  while (version && Date.now() + REPORT_QUIET_MS <= deadline) {
+    await new Promise((resolve) => setTimeout(resolve, REPORT_QUIET_MS));
+    const settled = readReportVersion(main);
+    if (!settled) return;
+    if (settled.signature === version.signature) {
+      const numbered = await readNumberedCitations(main, settled.indexes, deadline);
+      const current = readReportVersion(main);
+      if (current?.signature === settled.signature) return renderReport(current, numbered);
+      version = current;
+    } else {
+      version = settled;
+    }
+  }
+}
+
+function renderReport(
+  { title, snapshots, indexes }: NonNullable<ReturnType<typeof readReportVersion>>,
+  numbered: Awaited<ReturnType<typeof readNumberedCitations>>,
+) {
   const domCitations: DomCitation[] = [];
   const domMarkdown = snapshots.map((snapshot) => {
     for (const marker of snapshot.content.querySelectorAll(INLINE_CITATION)) {
@@ -137,7 +164,6 @@ export default defineContentScript({
     ctx.onInvalidated(() => browser.runtime.onMessage.removeListener(answer));
     let checkingStart = false;
     let checkingReport = false;
-    let previousMarkdown: string | undefined;
     const startTimer = ctx.setInterval(() => { void checkStart(); }, 300);
     const reportTimer = ctx.setInterval(() => { void checkReport(); }, 2_000);
     ctx.setTimeout(() => clearInterval(startTimer), 90_000);
@@ -166,10 +192,6 @@ export default defineContentScript({
         if (check.chatgptReport !== 'ready' || ctx.isInvalid) return;
         const report = await readReportOnce();
         if (!report) return;
-        // The report can still be filling in when its header says it is complete.
-        const settled = report.domMarkdown === previousMarkdown;
-        previousMarkdown = report.domMarkdown;
-        if (!settled) return;
         const response = await sendRequest({ type: 'chatgpt:completed-plan-report', ...report });
         if (response?.ok && (response.chatgptReport === 'accepted' || response.chatgptReport === 'denied')) clearInterval(reportTimer);
       } catch { /* The frame or extension worker can be reloading. */ }

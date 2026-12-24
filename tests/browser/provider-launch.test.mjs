@@ -228,6 +228,16 @@ test('Chromium package verifies launch, previews it without Send, and traces bot
   assert.match(snapshot.browserEngine, /^Chromium\//);
   assert.equal(snapshot.pending.saves, 0);
 
+  const manualChatGpt = providerTabs(browser).get('chatgpt');
+  assert.ok(manualChatGpt);
+  await manualChatGpt.locator('#send').click();
+  await panel.waitForFunction(async () => {
+    const { runs } = await chrome.runtime.sendMessage({ type: 'runs:list' });
+    const provider = runs[0]?.providerRuns?.chatgpt;
+    return provider?.status === 'researching' && provider.submission === 'confirmed';
+  });
+  assert.deepEqual((await readFixture(manualChatGpt)).sent.map(({ text }) => text), [query]);
+
   for (const tab of providerTabs(browser).values()) await tab.close();
   useScenario('supported');
   await editor.fill(query);

@@ -1,6 +1,6 @@
 import type { readDiagnostics } from './diagnostics';
 import type { LaunchCheckResult, LaunchStep } from './launch-trace';
-import type { CaptureJob, CapturedResearchTrail, DomCitation, ProviderId, ProviderRunStatus, Run, RunId } from './types';
+import type { CaptureJob, CapturedResearchTrail, DomCitation, ProviderId, ProviderRunStatus, ProviderSubmission, Run, RunId } from './types';
 
 export interface CurrentResponseSnapshot {
   provider: ProviderId;
@@ -16,11 +16,13 @@ export interface CurrentResponseSnapshot {
 
 export type RuntimeErrorCode = 'provider_terminal' | 'invalid_transition' | 'run_not_found'
   | 'conversation_mismatch' | 'capture_review_required';
-export type ContentStateReason = 'research_timeout' | 'provider_navigation';
+export type ContentStateReason = 'research_timeout' | 'provider_navigation'
+  | 'submission_attempted' | 'submission_confirmed' | 'fresh_run_required';
 
 export interface ProviderSnapshot {
   status: ProviderRunStatus;
   submittedAt?: number;
+  submission?: ProviderSubmission;
   researchTimedOutAt?: number;
   conversationKey?: string;
 }
@@ -69,8 +71,10 @@ export type BackgroundEvent = { type: 'runs:changed'; runs: Run[] } | {
   completionDebounceMs: number;
   resumeOnly: boolean;
   awaitLaunch?: boolean;
+  launchDeadline?: number;
   status: ProviderRunStatus;
   submittedAt?: number;
+  submission?: ProviderSubmission;
   researchTimedOutAt?: number;
   conversationKey?: string;
   captureAccepted?: boolean;

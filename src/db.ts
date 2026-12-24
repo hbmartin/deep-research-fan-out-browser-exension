@@ -79,6 +79,7 @@ function validProviderRun(value: unknown, provider: ProviderId): value is Provid
     && optionalString(value.artifactRevision)
     && optionalNumber(value.startedAt)
     && optionalNumber(value.submittedAt)
+    && (value.submission === undefined || ['pending', 'attempted', 'confirmed', 'fresh_run_required'].includes(String(value.submission)))
     && optionalNumber(value.researchTimedOutAt)
     && optionalNumber(value.completedAt)
     && optionalNumber(value.copiedAt)
@@ -404,9 +405,9 @@ export async function getJob(id: string): Promise<CaptureJob | undefined> {
 }
 export async function deleteJob(id: string): Promise<void> { await (await db()).delete('jobs', id); }
 
-export function isUsableCaptureJobReport(job: CaptureJob): boolean {
-  const dom = job.domMarkdown.trim();
-  return dom.length >= 40 || Boolean(job.copyControlObserved && dom);
+export function isUsableCaptureJobReport(job: CaptureJob, markdown = job.domMarkdown): boolean {
+  const text = markdown.trim();
+  return text.length >= 40 || Boolean(text && job.domMarkdown.trim() && (job.copyControlObserved || job.domOnly));
 }
 
 type CaptureRecoveryState =
