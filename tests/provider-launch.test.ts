@@ -3,7 +3,8 @@ import { ADAPTERS } from '../src/adapters';
 import type { BackgroundEvent, RuntimeRequest } from '../src/messages';
 import { findElement } from '../src/selectors';
 import type { ProviderId } from '../src/types';
-import { LAUNCH_CHECK_TIMEOUT_MS } from '../src/launch-trace';
+import { CHATGPT_PLAN_ORIGIN } from '../src/chatgpt-plan';
+import { grokExpertQuery, LAUNCH_CHECK_TIMEOUT_MS } from '../src/launch-trace';
 
 const query = 'Research topic\nCompare the evidence';
 let listener: (event: BackgroundEvent) => Promise<unknown>;
@@ -32,6 +33,15 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+/** Adds one element per line, as the providers' editors do. */
+function fill(composer: HTMLElement, draft: string) {
+  composer.replaceChildren(...draft.split('\n').map((text) => {
+    const line = document.createElement('div');
+    line.textContent = text;
+    return line;
+  }));
+}
+
 function page(controls: string, provider: ProviderId) {
   const editor = '<div id="prompt-textarea" role="textbox" contenteditable="true" style="position:fixed"></div>';
   document.body.innerHTML = (provider === 'gemini' ? `<rich-textarea>${editor}</rich-textarea>` : editor)
@@ -39,11 +49,7 @@ function page(controls: string, provider: ProviderId) {
   const composer = document.querySelector<HTMLElement>('#prompt-textarea')!;
   const paste = vi.fn((event: ClipboardEvent) => {
     event.preventDefault();
-    composer.replaceChildren(...event.clipboardData!.getData('text/plain').split('\n').map((text) => {
-      const line = document.createElement('div');
-      line.textContent = text;
-      return line;
-    }));
+    fill(composer, event.clipboardData!.getData('text/plain'));
   });
   composer.addEventListener('paste', paste);
   const send = vi.fn(() => composer.innerText);
@@ -343,7 +349,7 @@ describe('provider launch', () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(released).toBe(false);
     document.body.insertAdjacentHTML('beforeend', '<button aria-label="Research mode" aria-pressed="true" style="position:fixed"></button>');
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(20_000);
     expect(released).toBe(true);
     expect(send).toHaveBeenCalledTimes(1);
   });
@@ -391,6 +397,31 @@ describe('provider launch', () => {
     }
   });
 
+  it('retries a setup check when ChatGPT replaces its editor with an empty one', async () => {
+    const { composer, send } = page('<button id="tools" aria-label="Add files and more" style="position:fixed"></button>', 'chatgpt');
+    const editor = () => document.querySelector<HTMLElement>('#prompt-textarea')!;
+    const insert = vi.fn((name: string, _show: boolean, text: string) => {
+      if (name === 'insertText') fill(editor(), text);
+      return true;
+    });
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: insert });
+    try {
+      document.querySelector('#tools')!.addEventListener('click', () => {
+        const fresh = composer.cloneNode() as HTMLElement;
+        composer.replaceWith(fresh);
+        document.body.insertAdjacentHTML('beforeend', '<span data-testid="deep-research-pill" style="position:fixed"></span>');
+      });
+      await attach(ADAPTERS.chatgpt.entryUrl);
+      const result = listener({ type: 'content:check-launch', provider: 'chatgpt' });
+      await vi.advanceTimersByTimeAsync(5000);
+      await expect(result).resolves.toMatchObject({ ready: true });
+      expect(insert.mock.calls.filter(([name]) => name === 'insertText')).toHaveLength(2);
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(document, 'execCommand');
+    }
+  });
+
   it.each(['claude', 'grok'] as const)('recognizes longer %s Stop labels but not reading aloud', (provider) => {
     const matches = (label: string) => {
       document.body.innerHTML = `<button aria-label="${label}" style="position:fixed"></button>`;
@@ -398,6 +429,211 @@ describe('provider launch', () => {
     };
     for (const label of ['Stop', 'Stop response', 'Stop model response', 'Stop generating response', 'Stop the current research']) expect(matches(label)).toBe(true);
     for (const label of ['Stop reading aloud', 'Stop reading response', 'Stop sharing', 'Response stopped']) expect(matches(label)).toBe(false);
+  });
+});
+
+describe('submission recovery', () => {
+  const chat = 'https://claude.ai/chat/ours';
+  const researchOn = '<button aria-label="Research mode" aria-pressed="true" style="position:fixed"></button>';
+  const stop = '<button id="stop" aria-label="Stop response" style="position:fixed"></button>';
+  const userMessage = (text: string) => `<div class="turn" data-testid="user-message" style="position:fixed">${text}</div>`;
+  const finished = (text: string) => `<div class="turn" data-testid="assistant-message" data-is-streaming="false" style="position:fixed"><p>${text}</p>
+    <div data-testid="message-actions"><button data-testid="action-bar-copy" aria-label="Copy" style="position:fixed"></button></div></div>`;
+  let stored: { status: string; submission: string };
+  let reject: (message: Extract<RuntimeRequest, { type: 'content:state' }>) => string | undefined;
+
+  /** Answers like the coordinator, which records an attempt before it accepts a confirmation. */
+  beforeEach(() => {
+    stored = { status: 'setting_mode', submission: 'pending' };
+    reject = () => undefined;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (value: unknown) => {
+      const message = value as RuntimeRequest;
+      messages.push(message);
+      if (message.type !== 'content:state') return { ok: true };
+      const code = reject(message)
+        ?? (message.reason === 'submission_confirmed' && stored.submission !== 'attempted' ? 'invalid_transition' : undefined);
+      if (code) return { ok: false, error: code, code, providerState: { ...stored } };
+      if (message.reason === 'submission_attempted') stored.submission = 'attempted';
+      if (message.reason === 'submission_confirmed') stored.submission = 'confirmed';
+      if (message.reason === 'fresh_run_required') stored.submission = 'fresh_run_required';
+      stored.status = message.status;
+      return { ok: true, providerState: { ...stored, submittedAt: message.submittedAt, conversationKey: message.conversationKey } };
+    });
+  });
+
+  const reasons = () => messages.flatMap((message) => (message.type === 'content:state' && message.reason ? [message.reason] : []));
+  const moveTo = (url: string) => vi.stubGlobal('location', new URL(url));
+  const add = (html: string) => document.body.insertAdjacentHTML('beforeend', html);
+  const start = (state: Partial<Extract<BackgroundEvent, { type: 'content:start' }>>) => listener({
+    type: 'content:start', runId: 'launch-run', provider: 'claude', query, appendString: '',
+    geminiAutoApprove: true, completionDebounceMs: 3000, resumeOnly: true, status: 'submitting', ...state,
+  });
+  /** Attaches with a context, so trusted events reach the manual Send observer. */
+  async function attachWithEvents(url: string) {
+    moveTo(url);
+    const handlers = new Map<string, (event: Event) => void>();
+    const { default: entrypoint } = await import('../entrypoints/providers.content');
+    (entrypoint as unknown as { main(ctx: unknown): void }).main({
+      onInvalidated: vi.fn(),
+      addEventListener: (_target: EventTarget, type: string, handler: (event: Event) => void) => { handlers.set(type, handler); },
+    });
+    return (event: Event, target: EventTarget) => {
+      Object.defineProperties(event, { isTrusted: { value: true }, target: { value: target } });
+      handlers.get(event.type)!(event);
+    };
+  }
+
+  it('confirms a sent query when the provider is slow to show activity', async () => {
+    const { composer, send } = page(researchOn, 'claude');
+    document.querySelector('#send')!.addEventListener('click', () => { composer.replaceChildren(); moveTo(chat); });
+    await launch('claude');
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(stored).toEqual({ status: 'manual_required', submission: 'attempted' });
+    add(stop);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(stored).toEqual({ status: 'researching', submission: 'confirmed' });
+    expect(reasons()).not.toContain('fresh_run_required');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for its own chat after a failed Send instead of adopting an older one', async () => {
+    const { send } = page(researchOn, 'claude');
+    await launch('claude');
+    await vi.advanceTimersByTimeAsync(20_000);
+    document.querySelector('#prompt-textarea')!.replaceChildren();
+    moveTo('https://claude.ai/chat/older');
+    add(userMessage('An older question') + finished('An older answer with enough text to look like a finished report. '.repeat(3)));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(stored).toEqual({ status: 'manual_required', submission: 'attempted' });
+
+    document.querySelectorAll('.turn').forEach((turn) => turn.remove());
+    moveTo(chat);
+    add(userMessage('<p>Research topic</p><p>Compare the evidence</p>') + finished('The answer to this run, which finished in the meantime. '.repeat(3)));
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(stored).toEqual({ status: 'researching', submission: 'confirmed' });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends a confirmation again after the browser reported an old address', async () => {
+    const { composer } = page(researchOn, 'claude');
+    document.querySelector('#send')!.addEventListener('click', () => { composer.replaceChildren(); moveTo(chat); add(stop); });
+    let lagging = true;
+    reject = (message) => {
+      if (message.reason !== 'submission_confirmed' || !lagging) return undefined;
+      lagging = false;
+      return 'conversation_mismatch';
+    };
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await launch('claude');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(reasons()).toEqual(['submission_attempted', 'submission_confirmed', 'submission_confirmed']);
+    expect(stored).toEqual({ status: 'researching', submission: 'confirmed' });
+  });
+
+  it('records the attempt again when only the confirmation reached the coordinator', async () => {
+    const { composer } = page(researchOn, 'claude');
+    document.querySelector('#send')!.addEventListener('click', () => { composer.replaceChildren(); moveTo(chat); add(stop); });
+    let lagging = true;
+    reject = (message) => {
+      if (message.reason !== 'submission_attempted' || !lagging) return undefined;
+      lagging = false;
+      return 'conversation_mismatch';
+    };
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await launch('claude');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(stored).toEqual({ status: 'researching', submission: 'confirmed' });
+    expect(reasons()).not.toContain('fresh_run_required');
+  });
+
+  it('accepts a new research card while the composer holds a follow-up', async () => {
+    const { composer } = page('<span data-testid="deep-research-pill" style="position:fixed"></span>', 'chatgpt');
+    document.querySelector('#send')!.addEventListener('click', () => {
+      composer.textContent = 'A note for later';
+      moveTo('https://chatgpt.com/c/ours');
+      const card = document.createElement('iframe');
+      Object.defineProperty(card, 'src', { value: `${CHATGPT_PLAN_ORIGIN}/?app=skybridge` });
+      card.title = 'Deep research';
+      card.style.position = 'fixed';
+      document.body.append(card);
+    });
+    await launch('chatgpt');
+    expect(stored).toEqual({ status: 'researching', submission: 'confirmed' });
+  });
+
+  it.each([
+    ['is still streaming', () => stop],
+    ['already finished', () => userMessage(query) + finished('The finished report of this run, found after a reload. '.repeat(4))],
+  ])('recovers an attempted run whose chat %s after a reload', async (_name, content) => {
+    const { send } = page(researchOn + content(), 'claude');
+    stored = { status: 'submitting', submission: 'attempted' };
+    await attach(chat);
+    await start({ submission: 'attempted' });
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(reasons()).toEqual(['submission_confirmed']);
+    await vi.advanceTimersByTimeAsync(10_000);
+    if (!content().includes('stop')) expect(messages).toContainEqual(expect.objectContaining({ type: 'content:capture' }));
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('never repeats an attempted Send when setup is requested again', async () => {
+    const { send } = page(researchOn, 'claude');
+    await launch('claude');
+    await vi.advanceTimersByTimeAsync(20_000);
+    await start({ status: 'setting_mode', submission: 'attempted', resumeOnly: false });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([['Ctrl', { ctrlKey: true }, true], ['Cmd', { metaKey: true }, true], ['Shift', { shiftKey: true }, false]] as const)(
+    'handles %s+Enter in the prepared draft', async (_name, modifier, sends) => {
+      const { composer } = page('', 'claude');
+      fill(composer, query);
+      stored.status = 'manual_required';
+      const dispatch = await attachWithEvents(ADAPTERS.claude.entryUrl);
+      await start({ status: 'manual_required', submission: 'pending' });
+      dispatch(new KeyboardEvent('keydown', { key: 'Enter', ...modifier }), composer);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(reasons()).toEqual(sends ? ['submission_attempted'] : []);
+    },
+  );
+
+  it('recognizes Grok’s stored Expert query after a reload', async () => {
+    const { composer } = page('', 'grok');
+    fill(composer, grokExpertQuery(query));
+    stored.status = 'manual_required';
+    const dispatch = await attachWithEvents(ADAPTERS.grok.entryUrl);
+    await start({ provider: 'grok', status: 'manual_required', submission: 'pending', submittedQuery: grokExpertQuery(query) });
+    dispatch(new MouseEvent('click'), document.querySelector('#send')!);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(reasons()).toEqual(['submission_attempted']);
+  });
+
+  it('notices a quota limit that appears after an unconfirmed Send', async () => {
+    page(researchOn, 'claude');
+    await launch('claude');
+    await vi.advanceTimersByTimeAsync(20_000);
+    add('<div role="alert" style="position:fixed">You have reached your research limit.</div>');
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(stored.status).toBe('quota_exhausted');
+  });
+
+  it('resumes setup after the tab briefly showed another provider page', async () => {
+    const { send } = page('<button id="deep" aria-label="DeepSearch" aria-pressed="false" style="position:fixed"></button>', 'grok');
+    const toggle = document.querySelector('#deep')!;
+    toggle.addEventListener('click', () => {
+      toggle.setAttribute('aria-pressed', 'true');
+      moveTo('https://grok.com/settings/account');
+    }, { once: true });
+    await launch('grok');
+    expect(send).not.toHaveBeenCalled();
+    expect(reasons()).toEqual(['provider_navigation']);
+
+    moveTo(ADAPTERS.grok.entryUrl);
+    stored.status = 'setting_mode';
+    void start({ provider: 'grok', status: 'setting_mode', submission: 'pending', resumeOnly: false });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(send).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -491,6 +727,22 @@ describe('ChatGPT model switch', () => {
     expect(result).toMatchObject({ ready: true, detail: 'Research mode and the sample draft verified. Stopped before Send.' });
     expect(result.steps.at(-1)).toMatchObject({ stage: 'modePrerequisite', outcome: 'restored' });
     expect(state).toEqual({ model: 'Astra', level: 2 });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('puts the model back or says so when setup times out: %s', async (restores) => {
+    const { send, state } = modelPicker({ research: false, raisesEffort: () => restores });
+    await attach(ADAPTERS.chatgpt.entryUrl);
+    void listener({
+      type: 'content:start', runId: 'launch-run', provider: 'chatgpt', query, appendString: '', awaitLaunch: true,
+      geminiAutoApprove: true, completionDebounceMs: 3000, resumeOnly: false, status: 'setting_mode', launchDeadline: Date.now() + 5000,
+    });
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(state).toEqual({ model: 'Default', level: 0 });
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(state.level).toBe(restores ? 2 : 0);
+    expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', detail: restores
+      ? 'Automatic setup timed out. Check the provider tab before sending.' : expect.stringContaining('Choose your usual model again.') }));
     expect(send).not.toHaveBeenCalled();
   });
 

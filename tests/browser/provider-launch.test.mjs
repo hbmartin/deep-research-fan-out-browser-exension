@@ -464,3 +464,27 @@ test('a run replaces leftover drafts and is not blocked by a provider that never
   releasePages();
   for (const state of (await sent(['chatgpt'], 30_000)).values()) assert.deepEqual(state.sent, [{ text: query, mode: true }]);
 });
+
+test('a sent query is kept when its page reloads or its provider is slow to start', { timeout: 90_000 }, async (t) => {
+  const { browser, panel, useScenario } = await openFixtureBrowser(t);
+  useScenario('late-proof');
+  await panel.getByLabel('Research query').fill(query);
+  await panel.getByRole('button', { name: 'Run deep research', exact: true }).click();
+  const read = () => panel.evaluate(async () => (await chrome.runtime.sendMessage({ type: 'runs:list' })).runs[0]?.providerRuns);
+  const seen = new Set();
+  const deadline = Date.now() + 70_000;
+  for (;;) {
+    const runs = await read();
+    if (runs?.grok?.submission === 'attempted' && runs.grok.status === 'manual_required') seen.add('unconfirmed');
+    if (['claude', 'grok'].every((name) => runs?.[name]?.submission === 'confirmed')) break;
+    assert.ok(Date.now() < deadline, `A sent query was not confirmed: ${JSON.stringify(runs)}`);
+    await delay(200);
+  }
+  const { claude, grok } = await read();
+  assert.ok(seen.has('unconfirmed'), 'Grok must show its first activity only after the confirmation window.');
+  assert.deepEqual([claude.status, claude.conversationKey], ['researching', 'https://claude.ai/chat/reloaded']);
+  assert.deepEqual([grok.status, grok.conversationKey], ['researching', 'https://grok.com/c/slow-chat']);
+  const tabs = providerTabs(browser);
+  assert.deepEqual((await readFixture(tabs.get('claude'))).sent, [], 'A reloaded page must not send again.');
+  assert.equal((await readFixture(tabs.get('grok'))).sent.length, 1);
+});

@@ -3733,6 +3733,40 @@ describe('durable acceptance and state recovery regressions', () => {
     });
     expect((await getRun(stored.id))?.providerRuns.chatgpt?.conversationKey).toBeUndefined();
   });
+  it('records a manual Send without asking for input or losing its explanation', async () => {
+    const detail = 'Send the pre-filled query manually.';
+    const stored = run({ claude: { ...provider('claude', 1, 'manual_required'), submission: 'pending', statusDetail: detail, detachedSetupStatus: 'setting_mode', detachedAt: 1 } });
+    await putRun(stored);
+    await expect(coordinatorTestHooks.handleRequest({
+      type: 'content:state', runId: stored.id, provider: 'claude', status: 'manual_required', reason: 'submission_attempted',
+    }, { ...contentSender(1, ADAPTERS.claude.entryUrl), frameId: 0 })).resolves.toMatchObject({ ok: true, providerState: { submission: 'attempted' } });
+    expect(platform.notify).not.toHaveBeenCalled();
+    const saved = (await getRun(stored.id))!.providerRuns.claude!;
+    expect(saved.statusDetail).toBe(detail);
+    // Setup must not resume after a Send.
+    expect(saved.detachedSetupStatus).toBeUndefined();
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+  it('does not resume setup for a returning tab whose query may have been sent', async () => {
+    const stored = run({ claude: { ...provider('claude', 1, 'manual_required'), submission: 'attempted', detachedSetupStatus: 'setting_mode', detachedAt: 1 } });
+    await putRun(stored);
+    await coordinatorTestHooks.handleRequest({ type: 'content:hello', provider: 'claude', url: ADAPTERS.claude.entryUrl }, contentSender(1, ADAPTERS.claude.entryUrl));
+    await vi.waitFor(() => expect(platform.sendTabEvent).toHaveBeenCalledWith(1, expect.objectContaining({
+      type: 'content:start', resumeOnly: true, status: 'manual_required', submittedQuery: 'query',
+    })));
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+  it('exports the visible chat of a run that needs a fresh start', async () => {
+    const chat = 'https://chatgpt.com/c/already-there';
+    const stored = run({ chatgpt: { ...provider('chatgpt', 47, 'manual_required'), submission: 'fresh_run_required' } });
+    await putRun(stored);
+    tabsGet.mockResolvedValue({ id: 47, url: chat, title: 'Chat' } as Browser.tabs.Tab);
+    platform.sendTabEvent.mockImplementation(async (_tabId, event) => ((event as { type: string }).type === 'content:ping' ? { ok: true }
+      : { provider: 'chatgpt', pageUrl: chat, activeRunId: stored.id, conversationKey: chat, domMarkdown: 'The visible answer.', domCitations: [] }));
+    await expect(coordinatorTestHooks.handleRequest({ type: 'provider:copy-current', runId: stored.id, provider: 'chatgpt' }, {}))
+      .resolves.toMatchObject({ ok: true });
+    expect(platform.writeClipboard).toHaveBeenLastCalledWith(expect.stringContaining('The visible answer.'));
+  });
   it('uses the verified tab conversation when a same-document provider sender still has its entry URL', async () => {
     const stored = run({claude:{...provider('claude',1,'submitting'),submission:'attempted'}});
     await putRun(stored);
@@ -4064,7 +4098,8 @@ describe('front tab turns', () => {
     // A page load while its launch is waiting must not queue the provider twice.
     void coordinatorTestHooks.launchInForeground(stored, 'claude');
     await vi.waitFor(() => expect(started()).toEqual([704]));
-    await vi.advanceTimersByTimeAsync(44_000);
+    // ChatGPT gets extra time to put its model back after setup stops.
+    await vi.advanceTimersByTimeAsync(54_000);
     expect(started()).toEqual([704]);
     await vi.advanceTimersByTimeAsync(2_000);
     await second;
@@ -4088,7 +4123,7 @@ describe('front tab turns', () => {
     const first = coordinatorTestHooks.launchInForeground(stored, 'chatgpt');
     const second = coordinatorTestHooks.launchInForeground(stored, 'claude');
     await vi.waitFor(() => expect(finishPing).toBeDefined());
-    await vi.advanceTimersByTimeAsync(46_000);
+    await vi.advanceTimersByTimeAsync(56_000);
     await Promise.all([first, second]);
     finishPing?.({ ok: true });
     await vi.advanceTimersByTimeAsync(100);
@@ -4097,7 +4132,10 @@ describe('front tab turns', () => {
     await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
   });
 
-  it.each(['', ADAPTERS.chatgpt.entryUrl])('leaves a page while its URL is %j and its status is loading', async (url) => {
+  it.each(['', ADAPTERS.chatgpt.entryUrl])('leaves a page while its URL is %j, its status is loading and no script answers', async (url) => {
+    platform.sendTabEvent.mockRejectedValueOnce(new Error('Could not establish connection. Receiving end does not exist.'));
+    const executeScript = vi.fn();
+    Object.assign(browser, { scripting: { executeScript } });
     const stored = run({ chatgpt: provider('chatgpt', 710, 'opening') });
     await putRun(stored);
     tabsGet.mockResolvedValue({ id: 710, status: 'loading', url } as Browser.tabs.Tab);
@@ -4107,12 +4145,28 @@ describe('front tab turns', () => {
     await vi.advanceTimersByTimeAsync(9_000);
     vi.useRealTimers();
     await launch;
-    expect(platform.sendTabEvent).not.toHaveBeenCalled();
+    expect(started()).toEqual([]);
+    expect(executeScript).not.toHaveBeenCalled();
     expect(activations).toEqual([710, userTab]);
+    platform.sendTabEvent.mockReset().mockResolvedValue({ ok: true });
 
     tabsGet.mockResolvedValue({ id: 710, status: 'complete', url: ADAPTERS.chatgpt.entryUrl } as Browser.tabs.Tab);
     await hello(710, 'chatgpt');
     await vi.waitFor(() => expect(started()).toEqual([710]));
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+
+  it('starts setup in a page that answers while a subresource keeps it loading', async () => {
+    const stored = run({ chatgpt: provider('chatgpt', 712, 'opening') });
+    await putRun(stored);
+    tabsGet.mockResolvedValue({ id: 712, status: 'loading', url: ADAPTERS.chatgpt.entryUrl } as Browser.tabs.Tab);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const launch = coordinatorTestHooks.launchInForeground(stored, 'chatgpt');
+    await vi.waitFor(() => expect(tabsGet).toHaveBeenCalled());
+    await vi.advanceTimersByTimeAsync(9_000);
+    vi.useRealTimers();
+    await launch;
+    expect(started()).toEqual([712]);
     await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
   });
 

@@ -561,6 +561,27 @@ describe('Gemini report panel', () => {
     await expect(response).resolves.toMatchObject({ domMarkdown: expect.stringContaining('Findings of the latest report.') });
   });
 
+  it('verifies an open report through the earlier card when clicking its own card does nothing', async () => {
+    document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
+    let shown = 'latest';
+    const show = (name: string) => { if (shown !== name) { shown = name; panel(`Findings of the ${name} report.`, link); } };
+    panel('Findings of the latest report.', link);
+    document.querySelector('#first')!.addEventListener('click', () => show('older'));
+    document.querySelector('#second')!.addEventListener('click', () => show('latest'));
+    const response = listener({ type: 'capture:dom-current', provider: 'gemini' });
+    await vi.advanceTimersByTimeAsync(14_000);
+    await expect(response).resolves.toMatchObject({ domMarkdown: expect.stringContaining('Findings of the latest report.') });
+  });
+
+  it('does not export a same-title report that never changes', async () => {
+    document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
+    panel('Findings of an unknown report.', link);
+    const response = listener({ type: 'capture:dom-current', provider: 'gemini' });
+    const rejected = expect(response).rejects.toThrow('did not open');
+    await vi.advanceTimersByTimeAsync(14_000);
+    await rejected;
+  });
+
   it.each([
     ['waits for a slow source list', 3_000, [expect.objectContaining({ url: 'https://example.com/used' })], undefined],
     ['warns when the source list stays empty', undefined, [], [expect.stringContaining('source list did not load')]],

@@ -116,6 +116,15 @@ describe('ChatGPT research card', () => {
     expect(open.mock.calls.length).toBeGreaterThanOrEqual(sources ? 1 : 3);
   });
 
+  it('saves a finished report whose attributes keep changing', async () => {
+    completeReport({ 1: 'https://example.org/one', 2: 'https://example.org/two' });
+    let ticks = 0;
+    setInterval(() => { card.querySelector('p')!.setAttribute('data-state', String(ticks += 1)); }, 300);
+    await attach();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(reports()).toHaveLength(1);
+  });
+
   it('keeps asking while its run cannot accept a report yet', async () => {
     completeReport({ 1: 'https://example.org/one', 2: 'https://example.org/two' });
     answer = () => 'waiting';
