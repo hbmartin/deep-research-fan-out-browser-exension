@@ -8,6 +8,7 @@ let messages: RuntimeRequest[];
 let storedStatus: ProviderRunStatus;
 let submittedAt: number | undefined;
 let researchTimedOutAt: number | undefined;
+let geminiReportAwaiting: string | undefined;
 let invalidTransitions: string[];
 let planDebug: { planGuardCount(): number; planSnapshotBuildCount(): number };
 
@@ -18,6 +19,7 @@ beforeEach(async () => {
   invalidTransitions = [];
   submittedAt = undefined;
   researchTimedOutAt = undefined;
+  geminiReportAwaiting = undefined;
   document.body.replaceChildren();
   vi.stubGlobal('location', new URL('https://gemini.google.com/app/review'));
   vi.stubGlobal('defineContentScript', (value: unknown) => value);
@@ -36,8 +38,10 @@ beforeEach(async () => {
         researchTimedOutAt = undefined;
       } else if (message.reason === 'research_timeout') {
         researchTimedOutAt ??= Date.now();
+      } else if (message.reason === 'gemini_report_ambiguous') {
+        geminiReportAwaiting = message.geminiReportAwaiting;
       }
-      return { ok: true, providerState: { status: storedStatus, submittedAt, researchTimedOutAt } };
+      return { ok: true, providerState: { status: storedStatus, submittedAt, researchTimedOutAt, geminiReportAwaiting } };
     }),
   } });
   const module = await import('../entrypoints/providers.content');
@@ -84,6 +88,7 @@ async function start(
     type: 'content:start', runId: 'gemini-run', provider: 'gemini', query: 'Research topic', appendString: '',
     geminiAutoApprove: autoApprove, completionDebounceMs: 3000, resumeOnly: true,
     status, submittedAt, researchTimedOutAt, conversationKey: 'https://gemini.google.com/app/review',
+    geminiReportAwaiting,
   });
 }
 
@@ -510,9 +515,9 @@ describe('Gemini plan timeout recovery', () => {
 describe('Gemini report panel', () => {
   const answerWithCard = (id: string) => `<model-response style="position:fixed"><p>Your report is ready.</p>
     <immersive-entry-chip><gem-processing-card id="${id}" class="completed"><span class="card-title">Shared title</span></gem-processing-card></immersive-entry-chip></model-response>`;
-  const panel = (text: string, sources: string) => {
+  const panel = (text: string, sources: string, id = '') => {
     document.querySelector('deep-research-immersive-panel')?.remove();
-    document.body.insertAdjacentHTML('beforeend', `<deep-research-immersive-panel><h2>Shared title</h2>
+    document.body.insertAdjacentHTML('beforeend', `<deep-research-immersive-panel id="${id}"><h2>Shared title</h2>
       <div id="extended-response-markdown-content" aria-busy="false"><h1>Shared title</h1><p>${text}</p></div>
       <deep-research-source-lists><div data-test-id="used-sources-button"><button aria-expanded="false">Sources used</button></div>
       <div class="used-sources">${sources}</div></deep-research-source-lists></deep-research-immersive-panel>`);
@@ -521,9 +526,12 @@ describe('Gemini report panel', () => {
 
   it.each(['manual export', 'automatic capture'])('waits for the latest same-title card during %s', async (path) => {
     document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
-    panel('Findings of the older report.', link);
-    document.querySelector('#second')!.addEventListener('click', () => {
-      setTimeout(() => panel('Findings of the latest report.', link), 1500);
+    panel('Findings of the older report.', '<a href="https://example.com/older">Older source</a>', 'older-panel');
+    const target = document.querySelector('#second')!;
+    target.setAttribute('aria-controls', 'latest-panel');
+    target.addEventListener('click', () => {
+      setTimeout(() => panel('Delayed findings of the older report.', '<a href="https://example.com/older">Older source</a>', 'older-panel'), 900);
+      setTimeout(() => panel('Findings of the latest report.', link, 'latest-panel'), 2300);
     });
     const response = path === 'manual export' ? listener({ type: 'capture:dom-current', provider: 'gemini' }) : undefined;
     if (!response) await start('researching', false, Date.now());
@@ -548,38 +556,67 @@ describe('Gemini report panel', () => {
     });
   });
 
-  it('opens the latest card again when the first click closes its panel', async () => {
+  it('shares the panel between overlapping automatic capture and manual export', async () => {
     document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
-    panel('Findings of the latest report.', link);
-    document.querySelector('#second')!.addEventListener('click', () => {
-      const open = document.querySelector('deep-research-immersive-panel');
-      if (open) open.remove();
-      else panel('Findings of the latest report.', link);
-    });
-    const response = listener({ type: 'capture:dom-current', provider: 'gemini' });
+    panel('Findings of the older report.', link, 'older-panel');
+    const target = document.querySelector('#second')!;
+    target.setAttribute('aria-controls', 'latest-panel');
+    const open = vi.fn(() => setTimeout(() => panel('Findings of the latest report.', link, 'latest-panel'), 2000));
+    target.addEventListener('click', open);
+    await start('researching', false, Date.now());
+    await vi.advanceTimersByTimeAsync(4300);
+    expect(open).toHaveBeenCalledTimes(1);
+    const exported = listener({ type: 'capture:dom-current', provider: 'gemini' });
     await vi.advanceTimersByTimeAsync(7_000);
-    await expect(response).resolves.toMatchObject({ domMarkdown: expect.stringContaining('Findings of the latest report.') });
+    const latest = expect.objectContaining({ domMarkdown: expect.stringContaining('Findings of the latest report.') });
+    expect(await exported).toEqual(latest);
+    expect(captures()).toEqual([latest]);
+    expect(open).toHaveBeenCalledTimes(1);
   });
 
-  it('verifies an open report through the earlier card when clicking its own card does nothing', async () => {
+  it('does not switch to an earlier card to verify an unlinked same-title report', async () => {
     document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
-    let shown = 'latest';
-    const show = (name: string) => { if (shown !== name) { shown = name; panel(`Findings of the ${name} report.`, link); } };
     panel('Findings of the latest report.', link);
-    document.querySelector('#first')!.addEventListener('click', () => show('older'));
-    document.querySelector('#second')!.addEventListener('click', () => show('latest'));
+    const earlier = vi.fn(() => setTimeout(() => panel('Findings of the older report.', link), 1200));
+    document.querySelector('#first')!.addEventListener('click', earlier);
     const response = listener({ type: 'capture:dom-current', provider: 'gemini' });
-    await vi.advanceTimersByTimeAsync(14_000);
-    await expect(response).resolves.toMatchObject({ domMarkdown: expect.stringContaining('Findings of the latest report.') });
+    const rejected = expect(response).rejects.toThrow('could not be verified');
+    await vi.advanceTimersByTimeAsync(6000);
+    await rejected;
+    expect(earlier).not.toHaveBeenCalled();
   });
 
-  it('does not export a same-title report that never changes', async () => {
+  it('keeps an ambiguous report open for recovery even after reattaching the content script', async () => {
     document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
-    panel('Findings of an unknown report.', link);
-    const response = listener({ type: 'capture:dom-current', provider: 'gemini' });
-    const rejected = expect(response).rejects.toThrow('did not open');
-    await vi.advanceTimersByTimeAsync(14_000);
-    await rejected;
+    panel('Findings of the older report.', link, 'older-panel');
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const startedAt = Date.now();
+    await start('researching', false, startedAt);
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(storedStatus).toBe('manual_required');
+    expect(geminiReportAwaiting).toBeDefined();
+    expect(captures()).toHaveLength(0);
+
+    await listener({ type: 'content:stop', runId: 'gemini-run' });
+    document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
+    panel('Findings of the older report.', link, 'older-panel');
+    await start('manual_required', false, startedAt);
+    const click = vi.fn();
+    document.querySelector('#second')!.addEventListener('click', click);
+    document.body.dataset.unrelated = 'updated';
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(storedStatus).toBe('manual_required');
+    expect(click).not.toHaveBeenCalled();
+    expect(captures()).toHaveLength(0);
+
+    document.querySelector('#second')!.setAttribute('aria-controls', 'latest-panel');
+    panel('Findings of the latest report.', link, 'latest-panel');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(captures()).toEqual([expect.objectContaining({
+      domMarkdown: expect.stringContaining('Findings of the latest report.'),
+      domCitations: [{ url: 'https://example.com/used', title: 'Used study', sourceList: true, domOrder: 0, contextBefore: '', contextAfter: '' }],
+    })]);
+    expect(click).not.toHaveBeenCalled();
   });
 
   it.each([

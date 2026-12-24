@@ -17,7 +17,9 @@ export interface CurrentResponseSnapshot {
 export type RuntimeErrorCode = 'provider_terminal' | 'invalid_transition' | 'run_not_found'
   | 'conversation_mismatch' | 'capture_review_required';
 export type ContentStateReason = 'research_timeout' | 'provider_navigation'
-  | 'submission_attempted' | 'submission_confirmed' | 'fresh_run_required';
+  | 'submission_attempted' | 'submission_confirmed' | 'fresh_run_required' | 'gemini_report_ambiguous';
+
+export const GEMINI_REPORT_ATTENTION = 'Gemini’s full report could not be verified. Open the provider tab and select the intended report.';
 
 export interface ProviderSnapshot {
   status: ProviderRunStatus;
@@ -25,6 +27,7 @@ export interface ProviderSnapshot {
   submission?: ProviderSubmission;
   researchTimedOutAt?: number;
   conversationKey?: string;
+  geminiReportAwaiting?: string;
 }
 
 export type RuntimeRequest =
@@ -49,7 +52,7 @@ export type RuntimeRequest =
   | { type: 'chatgpt:check-plan-report' }
   | { type: 'chatgpt:completed-plan-report'; title: string; domMarkdown: string; domCitations: DomCitation[]; sourceWarnings?: string[] }
   | { type: 'content:launch-trace'; runId: RunId; provider: ProviderId; steps: LaunchStep[] }
-  | { type: 'content:state'; runId: RunId; provider: ProviderId; status: ProviderRunStatus; detail?: string; submittedAt?: number; reason?: ContentStateReason; conversationKey?: string; grokExpert?: boolean }
+  | { type: 'content:state'; runId: RunId; provider: ProviderId; status: ProviderRunStatus; detail?: string; submittedAt?: number; reason?: ContentStateReason; conversationKey?: string; grokExpert?: boolean; geminiReportAwaiting?: string }
   | { type: 'content:capture'; runId: RunId; provider: ProviderId; conversationKey?: string; domMarkdown: string; domCitations: DomCitation[]; researchTrail?: CapturedResearchTrail; title?: string; copyControlObserved?: boolean; domOnly?: boolean; sourceWarnings?: string[] }
   | { type: 'capture:clipboard-read'; requestId: string }
   | { type: 'capture:clipboard-write'; requestId: string; text: string }
@@ -79,6 +82,7 @@ export type BackgroundEvent = { type: 'runs:changed'; runs: Run[] } | {
   submission?: ProviderSubmission;
   researchTimedOutAt?: number;
   conversationKey?: string;
+  geminiReportAwaiting?: string;
   captureAccepted?: boolean;
 } | { type: 'content:ping'; provider: ProviderId }
   | { type: 'content:check-launch'; provider: ProviderId; useExistingDraft?: boolean }

@@ -451,7 +451,8 @@ describe('submission recovery', () => {
       messages.push(message);
       if (message.type !== 'content:state') return { ok: true };
       const code = reject(message)
-        ?? (message.reason === 'submission_confirmed' && stored.submission !== 'attempted' ? 'invalid_transition' : undefined);
+        ?? (message.reason === 'submission_confirmed' && stored.submission !== 'attempted'
+          || message.reason === 'fresh_run_required' && stored.submission !== 'pending' ? 'invalid_transition' : undefined);
       if (code) return { ok: false, error: code, code, providerState: { ...stored } };
       if (message.reason === 'submission_attempted') stored.submission = 'attempted';
       if (message.reason === 'submission_confirmed') stored.submission = 'confirmed';
@@ -490,6 +491,9 @@ describe('submission recovery', () => {
     await vi.advanceTimersByTimeAsync(20_000);
     expect(stored).toEqual({ status: 'manual_required', submission: 'attempted' });
     add(stop);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(stored).toEqual({ status: 'manual_required', submission: 'attempted' });
+    document.querySelector('#stop')!.insertAdjacentHTML('beforebegin', userMessage(query));
     await vi.advanceTimersByTimeAsync(3_000);
     expect(stored).toEqual({ status: 'researching', submission: 'confirmed' });
     expect(reasons()).not.toContain('fresh_run_required');
@@ -514,9 +518,59 @@ describe('submission recovery', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it('ignores an unrelated chat that opens inside the initial confirmation window', async () => {
+    const { composer } = page(researchOn, 'claude');
+    document.querySelector('#send')!.addEventListener('click', () => {
+      setTimeout(() => {
+        composer.replaceChildren();
+        moveTo('https://claude.ai/chat/older');
+        add(userMessage('A different prompt') + stop);
+      }, 8000);
+    });
+    await launch('claude');
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(stored).toEqual({ status: 'manual_required', submission: 'attempted' });
+    expect(reasons()).not.toContain('submission_confirmed');
+  });
+
+  it('ignores a matching historical turn when the latest reply belongs to another query', async () => {
+    page(researchOn + userMessage(query) + finished('Answer to the older matching turn.')
+      + userMessage('Unrelated follow-up question') + finished('Unrelated answer. '.repeat(8)), 'claude');
+    stored = { status: 'submitting', submission: 'attempted' };
+    await attach('https://claude.ai/chat/older');
+    await start({ submission: 'attempted' });
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(stored.submission).toBe('attempted');
+    expect(messages).not.toContainEqual(expect.objectContaining({ type: 'content:capture' }));
+  });
+
+  it.each([
+    ['Paris?', 'Tokyo?'],
+    ['Paris?', 'Paris!'],
+  ])('compares the end of a long query including punctuation (%s vs %s)', async (shown, requested) => {
+    const prefix = 'Compare the findings based on the evidence. '.repeat(7);
+    page(researchOn + userMessage(prefix + shown) + stop, 'claude');
+    stored = { status: 'submitting', submission: 'attempted' };
+    await attach('https://claude.ai/chat/older');
+    await start({ submission: 'attempted', query: prefix + requested });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(stored.submission).toBe('attempted');
+  });
+
+  it('recovers a finished report when the stale pending snapshot loses to a recorded Send', async () => {
+    const { send } = page(userMessage(query) + finished('The finished report from the recorded Send. '.repeat(8)), 'claude');
+    stored = { status: 'submitting', submission: 'attempted' };
+    await attach(chat);
+    await start({ submission: 'pending' });
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(reasons()).toEqual(['fresh_run_required', 'submission_confirmed']);
+    expect(messages).toContainEqual(expect.objectContaining({ type: 'content:capture' }));
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('sends a confirmation again after the browser reported an old address', async () => {
     const { composer } = page(researchOn, 'claude');
-    document.querySelector('#send')!.addEventListener('click', () => { composer.replaceChildren(); moveTo(chat); add(stop); });
+    document.querySelector('#send')!.addEventListener('click', () => { composer.replaceChildren(); moveTo(chat); add(userMessage(query) + stop); });
     let lagging = true;
     reject = (message) => {
       if (message.reason !== 'submission_confirmed' || !lagging) return undefined;
@@ -532,7 +586,7 @@ describe('submission recovery', () => {
 
   it('records the attempt again when only the confirmation reached the coordinator', async () => {
     const { composer } = page(researchOn, 'claude');
-    document.querySelector('#send')!.addEventListener('click', () => { composer.replaceChildren(); moveTo(chat); add(stop); });
+    document.querySelector('#send')!.addEventListener('click', () => { composer.replaceChildren(); moveTo(chat); add(userMessage(query) + stop); });
     let lagging = true;
     reject = (message) => {
       if (message.reason !== 'submission_attempted' || !lagging) return undefined;
@@ -551,6 +605,7 @@ describe('submission recovery', () => {
     document.querySelector('#send')!.addEventListener('click', () => {
       composer.textContent = 'A note for later';
       moveTo('https://chatgpt.com/c/ours');
+      add(`<div data-message-author-role="user">${query}<span contenteditable="false" app-mention-name="deep-research" app-mention-path="app://connector_openai_deep_research">Deep research</span></div>`);
       const card = document.createElement('iframe');
       Object.defineProperty(card, 'src', { value: `${CHATGPT_PLAN_ORIGIN}/?app=skybridge` });
       card.title = 'Deep research';
@@ -562,8 +617,9 @@ describe('submission recovery', () => {
   });
 
   it.each([
-    ['is still streaming', () => stop],
-    ['already finished', () => userMessage(query) + finished('The finished report of this run, found after a reload. '.repeat(4))],
+    ['is still streaming', () => userMessage(query) + stop],
+    ['already finished', () => userMessage(query) + finished('The finished report of this run, found after a reload. '.repeat(4))
+      + userMessage('An unanswered follow-up')],
   ])('recovers an attempted run whose chat %s after a reload', async (_name, content) => {
     const { send } = page(researchOn + content(), 'claude');
     stored = { status: 'submitting', submission: 'attempted' };
@@ -634,6 +690,28 @@ describe('submission recovery', () => {
     void start({ provider: 'grok', status: 'setting_mode', submission: 'pending', resumeOnly: false });
     await vi.advanceTimersByTimeAsync(10_000);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('rebuilds Grok’s query when a pre-Send detour changes Expert to DeepSearch', async () => {
+    const { composer, send } = page('<button aria-haspopup="menu" aria-label="Model: Expert" aria-expanded="false" style="position:fixed"></button>', 'grok');
+    const detour = (event: ClipboardEvent) => {
+      if (event.clipboardData?.getData('text/plain') !== grokExpertQuery(query)) return;
+      moveTo('https://grok.com/settings/account');
+    };
+    composer.addEventListener('paste', detour);
+    await launch('grok');
+    expect(send).not.toHaveBeenCalled();
+    expect(messages).toContainEqual(expect.objectContaining({ type: 'content:state', status: 'submitting', grokExpert: true }));
+    expect(reasons()).toContain('provider_navigation');
+
+    composer.removeEventListener('paste', detour);
+    composer.replaceChildren();
+    add('<button aria-label="DeepSearch" aria-pressed="true" style="position:fixed"></button>');
+    moveTo(ADAPTERS.grok.entryUrl);
+    stored.status = 'setting_mode';
+    await start({ provider: 'grok', status: 'setting_mode', submission: 'pending', resumeOnly: false, submittedQuery: grokExpertQuery(query) });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(send.mock.results.map(({ value }) => value)).toEqual([query]);
   });
 });
 
