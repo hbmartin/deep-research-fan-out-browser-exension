@@ -63,6 +63,7 @@ vi.mock('../src/report-storage', async (importOriginal) => ({
 }));
 
 import { coordinatorTestHooks } from '../src/coordinator';
+import { grokExpertQuery } from '../src/launch-trace';
 import { UnverifiedWriteError } from '../src/report-storage';
 
 async function saveAgain(runId: string, provider: ProviderId) {
@@ -3819,23 +3820,22 @@ describe('durable acceptance and state recovery regressions', () => {
     }
   });
 
-  it('restores a Gemini ambiguity hold without promoting the run back to researching', async () => {
-    const url = 'https://gemini.google.com/app/ours';
-    const stored = run({ gemini: { ...provider('gemini', 48, 'researching'), submission: 'confirmed', conversationKey: url } });
+  it('forgets Grok’s Expert query when setup resumes after a detour', async () => {
+    const stored = run({ grok: { ...provider('grok', 1, 'setting_mode'), submission: 'pending' } });
     await putRun(stored);
-    const sender = { ...contentSender(48, url), frameId: 0 };
-    const input = { type: 'content:state', runId: stored.id, provider: 'gemini', conversationKey: url } as const;
-    const geminiReportAwaiting = 'the same conversation and report card';
-    await expect(coordinatorTestHooks.handleRequest({
-      ...input, status: 'manual_required', reason: 'gemini_report_ambiguous', geminiReportAwaiting,
-    }, sender)).resolves.toMatchObject({ ok: true, providerState: { status: 'manual_required', geminiReportAwaiting } });
-    await expect(coordinatorTestHooks.handleRequest({ ...input, status: 'researching' }, sender))
-      .resolves.toMatchObject({ ok: false, code: 'invalid_transition', providerState: { geminiReportAwaiting } });
-    await coordinatorTestHooks.handleRequest({ type: 'content:hello', provider: 'gemini', url }, sender);
-    await vi.waitFor(() => expect(platform.sendTabEvent).toHaveBeenCalledWith(48, expect.objectContaining({
-      type: 'content:start', resumeOnly: true, status: 'manual_required', geminiReportAwaiting,
-    })));
-    expect(await getJob(`${stored.id}:gemini`)).toBeUndefined();
+    const input = { type: 'content:state', runId: stored.id, provider: 'grok' } as const;
+    const entry = ADAPTERS.grok.entryUrl;
+    await coordinatorTestHooks.handleRequest({ ...input, status: 'submitting', grokExpert: true }, { ...contentSender(1, entry), frameId: 0 });
+    expect((await getRun(stored.id))?.providerRuns.grok?.submittedQuery).toBe(grokExpertQuery('query'));
+    await coordinatorTestHooks.handleRequest({
+      ...input, status: 'manual_required', reason: 'provider_navigation',
+    }, { ...contentSender(1, 'https://grok.com/settings/account'), frameId: 0 });
+
+    tabsGet.mockResolvedValue({ id: 1, url: entry } as Browser.tabs.Tab);
+    await coordinatorTestHooks.handleRequest({ type: 'content:hello', provider: 'grok', url: entry }, contentSender(1, entry));
+    // The next pass can choose DeepSearch, so the draft it fills is the plain query again.
+    expect((await getRun(stored.id))?.providerRuns.grok).toMatchObject({ status: 'setting_mode', submittedQuery: 'query' });
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
   });
   it('uses the verified tab conversation when a same-document provider sender still has its entry URL', async () => {
     const stored = run({claude:{...provider('claude',1,'submitting'),submission:'attempted'}});

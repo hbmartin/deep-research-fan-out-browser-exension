@@ -6,7 +6,7 @@ import { ContentMessageError, sendContentMessage } from '@/src/content-messaging
 import { PROGRESS_TRAILING_DURATION } from '@/src/durations';
 import { CHATGPT_RESEARCH_MENTION, currentText, draftMatches, hasOtherDraft, injectQuery, submitWithEnter } from '@/src/injection';
 import { collectLaunchSteps, grokExpertQuery, LAUNCH_CHECK_QUERY, LAUNCH_CHECK_TIMEOUT_MS, MODEL_RESTORE_TIMEOUT_MS, type LaunchCheckResult, type LaunchResearchMode, type LaunchStep, type RecordLaunchStep } from '@/src/launch-trace';
-import { GEMINI_REPORT_ATTENTION, type BackgroundEvent, type ContentStateReason, type CurrentResponseSnapshot, type ProviderSnapshot } from '@/src/messages';
+import type { BackgroundEvent, ContentStateReason, CurrentResponseSnapshot, ProviderSnapshot } from '@/src/messages';
 import { findAll, findElement, findElementMatch, isEffectivelyHidden, isVisible } from '@/src/selectors';
 import { captureGrokResearchTrail, captureGrokResponseSources, trailCitations } from '@/src/sources';
 import { isSetupProviderStatus, submissionState } from '@/src/state';
@@ -34,7 +34,6 @@ interface ActiveRun {
   captureRetryAt: number;
   reportOpenFailures: number;
   geminiReportRetryTarget?: string;
-  geminiReportAwaiting?: string;
   completionCandidate?: StableResponseCandidate;
   timeoutGraceUntil?: number;
   captureSent: boolean;
@@ -109,8 +108,11 @@ const PLAN_APPENDED_REPORT_MIN_CHARS = 1000;
 const MAX_REPORT_OPEN_ATTEMPTS = 3;
 const EXPORT_TIMEOUT_MS = 15_000;
 const SUBMISSION_TIMEOUT_MS = 15_000;
+const QUERY_LABEL_ALLOWANCE = 40;
 const CHAT_ALREADY_STARTED = 'A chat had already started in this tab and the run’s query could not be verified. Start a fresh run, or export this chat from the provider tab.';
 const UNVERIFIED_SEND = 'The query could not be verified yet. The extension will keep watching this tab.';
+const SEND_NOT_RECORDED = 'The Send could not be recorded, so the query was not sent. Check the draft and send it from the provider tab.';
+const SETUP_TIMED_OUT = 'Automatic setup timed out. Check the provider tab before sending.';
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -132,7 +134,6 @@ function applyProviderState(run: ActiveRun, snapshot: ProviderSnapshot): void {
   if (run.submission === 'attempted' || run.submission === 'confirmed') run.submissionAttempted = true;
   run.researchTimedOutAt = snapshot.researchTimedOutAt;
   run.conversationKey = normalizeConversationKey(snapshot.conversationKey, run.adapter.id) ?? run.conversationKey;
-  run.geminiReportAwaiting = snapshot.geminiReportAwaiting;
   if (snapshot.researchTimedOutAt === undefined) {
     run.timeoutActivity = { phase: 'hydrating' };
     run.timeoutGraceUntil = undefined;
@@ -140,10 +141,7 @@ function applyProviderState(run: ActiveRun, snapshot: ProviderSnapshot): void {
   if (isTerminalProviderStatus(snapshot.status)) stopRun(run);
 }
 
-async function report(
-  status: ProviderRunStatus, detail?: string, submittedAt?: number, reason?: ContentStateReason,
-  extra?: { grokExpert?: boolean; geminiReportAwaiting?: string },
-): Promise<void> {
+async function report(status: ProviderRunStatus, detail?: string, submittedAt?: number, reason?: ContentStateReason, grokExpert?: boolean): Promise<void> {
   if (!active) return;
   const run = active;
   assertCurrent(run);
@@ -157,7 +155,7 @@ async function report(
   await run.reporter.report({
     type: 'content:state', runId: run.id, provider: run.adapter.id,
     status, detail, submittedAt: reportSubmittedAt, reason, conversationKey,
-    ...extra,
+    ...(grokExpert ? { grokExpert } : {}),
   });
   if (reason === 'provider_navigation') {
     const page = classifyProviderPage(location.href, run.adapter.id);
@@ -739,7 +737,15 @@ async function automate(
     signal.throwIfAborted();
     if (launchDeadline !== undefined && Date.now() >= launchDeadline) throw new Error('Provider setup timed out.');
   };
+  /** Ends setup without a Send and puts back a model that setup changed. */
+  const stopBeforeSend = async (detail: string, reason?: ContentStateReason) => {
+    run.manualSetupRequired = true;
+    const restored = await modelPicker.restore(AbortSignal.any([run.abort.signal, AbortSignal.timeout(MODEL_RESTORE_TIMEOUT_MS)]));
+    reportEventually('manual_required', restored ? detail : `${detail} ${MODEL_NOT_RESTORED}`, undefined, reason);
+  };
   assertLaunch();
+  // Setup chooses Grok's mode again, so an earlier pass's Expert query no longer describes the draft.
+  run.submittedQuery = run.baseQuery;
   if (run.status === 'pending') await report('opening');
   if (run.status !== 'setting_mode') await report('awaiting_ready');
   assertLaunch();
@@ -748,7 +754,7 @@ async function automate(
     async reportPhase(status, grokExpert) {
       assertLaunch();
       if (status === 'submitting') run.submittedQuery = grokExpert ? grokExpertQuery(run.baseQuery) : run.baseQuery;
-      if (run.status !== status) await report(status, undefined, undefined, undefined, grokExpert ? { grokExpert } : undefined);
+      if (run.status !== status) await report(status, undefined, undefined, undefined, grokExpert);
     },
   }, modelPicker);
   assertCurrent(run);
@@ -767,8 +773,23 @@ async function automate(
   const page = classifyProviderPage(location.href, adapter.id);
   if (page.kind === 'conversation') { requireFreshRun(run); return; }
   if (page.kind !== 'entry') {
-    run.manualSetupRequired = true;
-    reportEventually('manual_required', `Return to the new ${adapter.label} chat to continue setup.`, undefined, 'provider_navigation');
+    await stopBeforeSend(`Return to the new ${adapter.label} chat to continue setup.`, 'provider_navigation');
+    return;
+  }
+  // Record the Send before clicking. A detour that outran this report would resume setup and send the query twice.
+  const recorded = await report(run.status, undefined, undefined, 'submission_attempted').then(() => true, () => false);
+  if (active !== run || run.stopped) return;
+  if (!recorded) {
+    record({ stage: 'result', outcome: 'blocked' });
+    await stopBeforeSend(SEND_NOT_RECORDED);
+    return;
+  }
+  // The page can change while the report is in flight, and this run will not be set up again.
+  const timedOut = signal.aborted || (launchDeadline !== undefined && Date.now() >= launchDeadline);
+  if (timedOut || classifyProviderPage(location.href, adapter.id).kind !== 'entry' || !composer.isConnected
+    || !draftMatches(composer, run.submittedQuery) || (submit && !submit.isConnected)) {
+    record({ stage: 'result', outcome: timedOut ? 'timed_out' : 'blocked' });
+    await stopBeforeSend(timedOut ? SETUP_TIMED_OUT : 'The page changed before Send. Check the draft and send it from the provider tab.');
     return;
   }
   markSubmissionAttempted(run);
@@ -793,14 +814,28 @@ function precedes(left: Node, right: Node): boolean {
   return Boolean(left.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING);
 }
 
+/** Editors and message bubbles format the same query differently, so compare only its letters and digits. */
+function comparableText(value: string): string {
+  return value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+/** A short label may sit beside the query, but a longer question that only contains it is a different one. */
+function showsQuery(shown: string, query: string): boolean {
+  const text = comparableText(shown);
+  // A rendered numbered list drops its numerals.
+  const wanted = [query, query.replace(/^[ \t]*\d+[.)][ \t]+/gm, '')].map(comparableText);
+  if (!wanted[0]) return normalizeVisibleText(shown.normalize('NFC')) === normalizeVisibleText(query.normalize('NFC'));
+  return wanted.some((item) => item && text.includes(item) && text.length <= item.length + QUERY_LABEL_ALLOWANCE);
+}
+
 /** Verify the specific user turn before adopting provider activity or a response. */
 function submissionEvidence(run: ActiveRun): HTMLElement | null {
   const { adapter } = run;
   if (classifyProviderPage(location.href, adapter.id).kind === 'unsupported') return null;
-  const query = normalizeVisibleText(run.submittedQuery.normalize('NFC'));
-  if (!query) return null;
+  const query = run.submittedQuery;
+  if (!normalizeVisibleText(query)) return null;
   const editor = findElement([...adapter.selectors.composer, ...adapter.selectors.composerFallback ?? []]);
-  if (editor && normalizeVisibleText(currentText(editor).normalize('NFC')) === query) return null;
+  if (editor && showsQuery(currentText(editor), query)) return null;
 
   const card = adapter.id === 'chatgpt' ? latestChatGptCard() : null;
   const latestResponse = candidateResponseRoots(adapter).at(-1) ?? null;
@@ -812,8 +847,7 @@ function submissionEvidence(run: ActiveRun): HTMLElement | null {
   const turn = reply ? messages.findLast((message) => !message.contains(reply) && precedes(message, reply)) : messages.at(-1);
   if (!turn || run.userMessageBaseline.has(turn)) return null;
   const body = adapter.id === 'gemini' ? turn.querySelector<HTMLElement>('.query-text') ?? turn : turn;
-  const prompt = visibleMessageText(body, CHATGPT_RESEARCH_MENTION).normalize('NFC');
-  if (prompt !== query) return null;
+  if (!showsQuery(visibleMessageText(body, CHATGPT_RESEARCH_MENTION), query)) return null;
   if (latestCard || isNewFinalResponse(latestResponse, run.finalResponseBaseline)) return turn;
   // Global controls can belong to a newer, unanswered turn.
   return turn === messages.at(-1) && (stop || plan) ? turn : null;
@@ -1041,9 +1075,9 @@ interface ReportRead {
   sourceWarnings: string[];
 }
 
-async function readReport(adapter: ProviderAdapter, root: HTMLElement, signal: AbortSignal, allowGeminiOpen = true): Promise<ReportRead> {
+async function readReport(adapter: ProviderAdapter, root: HTMLElement, signal: AbortSignal): Promise<ReportRead> {
   const card = adapter.id === 'gemini' ? geminiCompletedCard(root) : null;
-  if (card) return readGeminiReport(root, card, signal, allowGeminiOpen);
+  if (card) return readGeminiReport(root, card, signal);
   const report = adapter.id === 'claude' ? await claudeArtifactReport(root, signal) : root;
   const snapshot = createResponseSnapshot(report);
   return { snapshot, citations: domCitationInventory(report, adapter, snapshot), sourceWarnings: [] };
@@ -1065,11 +1099,10 @@ function grokSourcesControl(root: HTMLElement): HTMLElement | null {
 
 const GEMINI_COMPLETED_CARD = 'immersive-entry-chip gem-processing-card.completed';
 const GEMINI_REPORT_BODY = '#extended-response-markdown-content';
-const openingGeminiCards = new WeakSet<HTMLElement>();
-const duplicateGeminiCards = new WeakSet<HTMLElement>();
 
+/** Another report on the page has the same title, and a panel shows only its title. */
 class GeminiReportAmbiguousError extends Error {
-  constructor() { super(GEMINI_REPORT_ATTENTION); }
+  constructor() { super('Gemini’s full report could not be verified because another report in this chat has the same title.'); }
 }
 
 function geminiCompletedCard(root?: HTMLElement | null): HTMLElement | null {
@@ -1080,15 +1113,14 @@ function geminiCardTitle(card: HTMLElement): string {
   return normalizeActivityText(card.querySelector('.card-title')?.textContent ?? '');
 }
 
+/** Names a report across re-renders, so its failed attempts are counted together. */
 function geminiReportTarget(root: HTMLElement, card: HTMLElement): string {
-  const page = classifyProviderPage(location.href, 'gemini');
-  const key = page.kind === 'conversation' ? page.key : page.kind;
-  const ordinal = [...document.querySelectorAll(GEMINI_COMPLETED_CARD)].indexOf(card);
-  return JSON.stringify([key, root.getAttribute('data-message-id') || root.id, ordinal, geminiCardTitle(card)]);
+  return JSON.stringify([root.getAttribute('data-message-id') || root.id, geminiCardTitle(card)]);
 }
 
-function geminiCardsWithTitle(title: string): HTMLElement[] {
-  return [...document.querySelectorAll<HTMLElement>(GEMINI_COMPLETED_CARD)].filter((card) => geminiCardTitle(card) === title);
+function geminiSameTitleCards(card: HTMLElement): HTMLElement[] {
+  const title = geminiCardTitle(card);
+  return [...document.querySelectorAll<HTMLElement>(GEMINI_COMPLETED_CARD)].filter((other) => other !== card && geminiCardTitle(other) === title);
 }
 
 function geminiPanelIds(card: HTMLElement): string[] {
@@ -1097,53 +1129,47 @@ function geminiPanelIds(card: HTMLElement): string[] {
     .flatMap((control) => control?.getAttribute('aria-controls')?.trim().split(/\s+/).filter(Boolean) ?? []);
 }
 
-function geminiReportBody(card: HTMLElement, requireLink = false): HTMLElement | null {
+/** The visible panel that shows this card's report, loaded or not. */
+function geminiReportPanel(card: HTMLElement): HTMLElement | null {
   if (!card.isConnected) return null;
   const title = geminiCardTitle(card);
   if (!title) return null;
-  const peers = geminiCardsWithTitle(title).filter((other) => other !== card);
-  if (peers.length) duplicateGeminiCards.add(card);
-  const mustBeLinked = requireLink || duplicateGeminiCards.has(card);
-  const panelIds = mustBeLinked ? geminiPanelIds(card).filter((id) => !peers.some((other) => geminiPanelIds(other).includes(id))) : [];
+  const peers = geminiSameTitleCards(card);
+  // A title cannot tell two same-title reports apart, so the card has to name its panel.
+  const panelIds = peers.length ? geminiPanelIds(card).filter((id) => !peers.some((other) => geminiPanelIds(other).includes(id))) : undefined;
   const panels = [...document.querySelectorAll<HTMLElement>('deep-research-immersive-panel')].filter((panel) => (
-    !isEffectivelyHidden(panel) && (!mustBeLinked || (panelIds.includes(panel.id) && document.getElementById(panel.id) === panel))
+    !isEffectivelyHidden(panel) && (!panelIds || (panelIds.includes(panel.id) && document.getElementById(panel.id) === panel))
     && [...panel.querySelectorAll('h2, [role="heading"][aria-level="2"]')]
       .some((heading) => !heading.closest(GEMINI_REPORT_BODY) && normalizeActivityText(heading.textContent ?? '') === title)
   ));
-  if (panels.length !== 1) return null;
-  const body = panels[0]!.querySelector<HTMLElement>(`${GEMINI_REPORT_BODY}[aria-busy="false"]`);
+  return panels.length === 1 ? panels[0]! : null;
+}
+
+function geminiReportBody(card: HTMLElement): HTMLElement | null {
+  const body = geminiReportPanel(card)?.querySelector<HTMLElement>(`${GEMINI_REPORT_BODY}[aria-busy="false"]`);
   return body?.querySelector('h1, h2, p') ? body : null;
 }
 
 /** Manual export and automatic capture both drive the same panel. */
-function readGeminiReport(root: HTMLElement, card: HTMLElement, signal: AbortSignal, allowOpen: boolean): Promise<ReportRead> {
-  const target = geminiReportTarget(root, card);
+function readGeminiReport(root: HTMLElement, card: HTMLElement, signal: AbortSignal): Promise<ReportRead> {
   const read = geminiReportReadTail.then(async () => {
     signal.throwIfAborted();
-    const title = geminiCardTitle(card);
-    if (!title) throw new Error('Gemini’s completed research card has no title.');
-    const requireLink = !allowOpen || Boolean(active?.geminiReportAwaiting);
-    const currentBody = () => geminiCompletedCard(root) === card && geminiReportTarget(root, card) === target
-      ? geminiReportBody(card, requireLink) : null;
+    if (!geminiCardTitle(card)) throw new Error('Gemini’s completed research card has no title.');
+    const currentBody = () => geminiCompletedCard(root) === card ? geminiReportBody(card) : null;
+    // Only a same-title report that is on the page now makes a failed read ambiguous.
+    const failure = (message: string) => geminiSameTitleCards(card).length ? new GeminiReportAmbiguousError() : new Error(message);
     let opened = currentBody();
-    const shared = requireLink || duplicateGeminiCards.has(card);
-    if (!opened && allowOpen && card.isConnected && geminiReportTarget(root, card) === target) {
-      // Click only the requested card. Its relationship to the panel may appear after opening.
-      if (!shared || !openingGeminiCards.has(card)) {
-        if (shared) openingGeminiCards.add(card);
-        card.click();
-        opened = await waitFor(currentBody, 5000, signal);
-      }
+    if (!opened && geminiCompletedCard(root) === card) {
+      // A click on a card whose panel is open can close it, so a panel that is still loading is left alone.
+      // Only this card is clicked. It may name its panel only once the panel is open.
+      if (!geminiReportPanel(card)) card.click();
+      opened = await waitFor(currentBody, 5000, signal);
     }
     signal.throwIfAborted();
-    if (!opened) {
-      if (shared || duplicateGeminiCards.has(card)) throw new GeminiReportAmbiguousError();
-      throw new Error('Gemini’s completed research report did not open.');
-    }
-    openingGeminiCards.delete(card);
+    if (!opened) throw failure('Gemini’s completed research report did not open.');
     const report = opened;
     const assertPanel = () => {
-      if (currentBody() !== report) throw new GeminiReportAmbiguousError();
+      if (currentBody() !== report) throw failure('Gemini’s research report changed while it was being read.');
     };
     const sourceWarnings: string[] = [];
     const sources = await geminiReportSources(report, signal, sourceWarnings, assertPanel);
@@ -1337,21 +1363,18 @@ async function capture(root: HTMLElement, copyControlObserved: boolean): Promise
     }
     let read: ReportRead;
     try {
-      read = await readReport(capturingRun.adapter, root, capturingRun.abort.signal, !capturingRun.geminiReportAwaiting);
+      read = await readReport(capturingRun.adapter, root, capturingRun.abort.signal);
     } catch (error) {
       assertCurrent(capturingRun);
-      if (capturingRun.geminiReportAwaiting) return;
       capturingRun.reportOpenFailures += 1;
       if (capturingRun.reportOpenFailures < MAX_REPORT_OPEN_ATTEMPTS) throw error;
-      if (geminiTarget && error instanceof GeminiReportAmbiguousError) {
-        await report('manual_required', GEMINI_REPORT_ATTENTION, undefined, 'gemini_report_ambiguous', { geminiReportAwaiting: geminiTarget });
-        return;
-      }
       const snapshot = createResponseSnapshot(root);
       read = {
         snapshot,
         citations: domCitationInventory(root, capturingRun.adapter, snapshot),
-        sourceWarnings: [`${capturingRun.adapter.label}’s full report did not open, so this is only its reply in the conversation.`],
+        sourceWarnings: [error instanceof GeminiReportAmbiguousError
+          ? 'Another Gemini report in this chat has the same title, so the full report could not be verified. This is only its reply in the conversation.'
+          : `${capturingRun.adapter.label}’s full report did not open, so this is only its reply in the conversation.`],
       };
     }
     const { snapshot: initialSnapshot, citations: before, sourceWarnings } = read;
@@ -1475,7 +1498,10 @@ function inspectUnverifiedRun(run: ActiveRun, { kind }: ProviderPageIdentity): v
     run.navigationReported = false;
     if (findTrustedPageQuotaNotice(adapter, candidateResponseRoots(adapter))) {
       reportEventually('quota_exhausted', `${adapter.label} deep research limit reached.`);
-    } else confirmLateSubmission(run);
+    } else if (!confirmLateSubmission(run) && run.submission === 'attempted' && run.status === 'submitting') {
+      // Nothing else is waiting on this Send, so the run would stay here without asking for attention.
+      reportEventually('manual_required', UNVERIFIED_SEND);
+    }
   }
 }
 
@@ -1533,17 +1559,6 @@ function inspectPage(): void {
 
   const candidateRoots = candidateResponseRoots(adapter);
   const finalRoots = completedResponseRootsForCandidates(adapter, candidateRoots);
-  const awaitingGeminiReport = active.geminiReportAwaiting;
-  if (awaitingGeminiReport) {
-    const target = finalRoots.find((root) => {
-      const card = geminiCompletedCard(root);
-      return card && geminiReportTarget(root, card) === awaitingGeminiReport && geminiReportBody(card, true);
-    });
-    if (target && now >= active.captureRetryAt) {
-      void capture(target, false).catch((error) => console.error('Could not deliver the verified Gemini report.', error));
-    }
-    return;
-  }
   const latestResponse = candidateRoots.at(-1) ?? null;
   const latestFinalResponse = latestResponse && finalRoots.includes(latestResponse) ? latestResponse : null;
   let plan = adapter.selectors.planApproval ? findAll(adapter.selectors.planApproval).at(-1) ?? null : null;
@@ -1835,7 +1850,7 @@ async function traceAutomation(run: ActiveRun, launchDeadline?: number): Promise
       || await modelPicker.restore(AbortSignal.any([run.abort.signal, AbortSignal.timeout(MODEL_RESTORE_TIMEOUT_MS)]));
     if (active === run && !run.stopped && !(error instanceof ContentMessageError)) {
       run.manualSetupRequired = true;
-      const detail = timedOut ? 'Automatic setup timed out. Check the provider tab before sending.'
+      const detail = timedOut ? SETUP_TIMED_OUT
         : 'Automatic setup could not finish. Check the provider tab before sending.';
       reportEventually('manual_required', restored ? detail : `${detail} ${MODEL_NOT_RESTORED}`);
     }
@@ -1883,7 +1898,6 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
           researchTimedOutAt: event.researchTimedOutAt, conversationKey: event.conversationKey });
       }
       active.conversationKey ??= normalizeConversationKey(event.conversationKey, active.adapter.id);
-      active.geminiReportAwaiting ??= event.geminiReportAwaiting;
       observeConversation(active);
       beginMonitoring();
       if (event.resumeOnly || active.submissionAttempted || active.manualSetupRequired) return;
@@ -1927,7 +1941,6 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
     submission,
     researchTimedOutAt: event.researchTimedOutAt,
     conversationKey: normalizeConversationKey(event.conversationKey, adapter.id),
-    geminiReportAwaiting: event.geminiReportAwaiting,
     captureSent: event.captureAccepted === true,
     stopped: false, abort: new AbortController(), captureInFlight: false, captureFailureCount: 0, captureRetryAt: 0, reportOpenFailures: 0,
     finalResponseBaseline: createFinalResponseBaseline(
@@ -1947,7 +1960,6 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
         submittedAt: request.submittedAt,
         researchTimedOutAt: request.status === 'researching' ? undefined : run.researchTimedOutAt,
         conversationKey: request.reason === 'fresh_run_required' ? undefined : request.conversationKey ?? run.conversationKey,
-        geminiReportAwaiting: request.geminiReportAwaiting ?? run.geminiReportAwaiting,
       };
       applyProviderState(run, {
         ...snapshot,

@@ -8,7 +8,6 @@ let messages: RuntimeRequest[];
 let storedStatus: ProviderRunStatus;
 let submittedAt: number | undefined;
 let researchTimedOutAt: number | undefined;
-let geminiReportAwaiting: string | undefined;
 let invalidTransitions: string[];
 let planDebug: { planGuardCount(): number; planSnapshotBuildCount(): number };
 
@@ -19,7 +18,6 @@ beforeEach(async () => {
   invalidTransitions = [];
   submittedAt = undefined;
   researchTimedOutAt = undefined;
-  geminiReportAwaiting = undefined;
   document.body.replaceChildren();
   vi.stubGlobal('location', new URL('https://gemini.google.com/app/review'));
   vi.stubGlobal('defineContentScript', (value: unknown) => value);
@@ -38,10 +36,8 @@ beforeEach(async () => {
         researchTimedOutAt = undefined;
       } else if (message.reason === 'research_timeout') {
         researchTimedOutAt ??= Date.now();
-      } else if (message.reason === 'gemini_report_ambiguous') {
-        geminiReportAwaiting = message.geminiReportAwaiting;
       }
-      return { ok: true, providerState: { status: storedStatus, submittedAt, researchTimedOutAt, geminiReportAwaiting } };
+      return { ok: true, providerState: { status: storedStatus, submittedAt, researchTimedOutAt } };
     }),
   } });
   const module = await import('../entrypoints/providers.content');
@@ -88,7 +84,6 @@ async function start(
     type: 'content:start', runId: 'gemini-run', provider: 'gemini', query: 'Research topic', appendString: '',
     geminiAutoApprove: autoApprove, completionDebounceMs: 3000, resumeOnly: true,
     status, submittedAt, researchTimedOutAt, conversationKey: 'https://gemini.google.com/app/review',
-    geminiReportAwaiting,
   });
 }
 
@@ -586,37 +581,70 @@ describe('Gemini report panel', () => {
     expect(earlier).not.toHaveBeenCalled();
   });
 
-  it('keeps an ambiguous report open for recovery even after reattaching the content script', async () => {
+  it('saves the reply with a warning when a same-title report cannot be verified', async () => {
     document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
     panel('Findings of the older report.', link, 'older-panel');
+    const earlier = vi.fn();
+    document.querySelector('#first')!.addEventListener('click', earlier);
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const startedAt = Date.now();
-    await start('researching', false, startedAt);
+    await start('researching', false, Date.now());
     await vi.advanceTimersByTimeAsync(40_000);
-    expect(storedStatus).toBe('manual_required');
-    expect(geminiReportAwaiting).toBeDefined();
-    expect(captures()).toHaveLength(0);
-
-    await listener({ type: 'content:stop', runId: 'gemini-run' });
-    document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
-    panel('Findings of the older report.', link, 'older-panel');
-    await start('manual_required', false, startedAt);
-    const click = vi.fn();
-    document.querySelector('#second')!.addEventListener('click', click);
-    document.body.dataset.unrelated = 'updated';
-    await vi.advanceTimersByTimeAsync(40_000);
-    expect(storedStatus).toBe('manual_required');
-    expect(click).not.toHaveBeenCalled();
-    expect(captures()).toHaveLength(0);
-
-    document.querySelector('#second')!.setAttribute('aria-controls', 'latest-panel');
-    panel('Findings of the latest report.', link, 'latest-panel');
-    await vi.advanceTimersByTimeAsync(10_000);
+    expect(earlier).not.toHaveBeenCalled();
     expect(captures()).toEqual([expect.objectContaining({
-      domMarkdown: expect.stringContaining('Findings of the latest report.'),
-      domCitations: [{ url: 'https://example.com/used', title: 'Used study', sourceList: true, domOrder: 0, contextBefore: '', contextAfter: '' }],
+      domOnly: true,
+      domMarkdown: expect.stringContaining('Your report is ready.'),
+      sourceWarnings: [expect.stringContaining('same title')],
     })]);
+    expect((captures()[0] as { domMarkdown: string }).domMarkdown).not.toContain('older report');
+    // The run finishes with what it has. It does not wait for a selection it could never verify.
+    expect(storedStatus).toBe('researching');
+  });
+
+  it('falls back to the reply when a uniquely titled report keeps closing while its sources load', async () => {
+    document.body.innerHTML = answerWithCard('only');
+    document.querySelector('#only')!.addEventListener('click', () => {
+      panel('The full research findings are in this panel.', '');
+      setTimeout(() => document.querySelector('deep-research-immersive-panel')?.remove(), 1000);
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await start('researching', false, Date.now());
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(captures()).toEqual([expect.objectContaining({
+      domOnly: true,
+      domMarkdown: expect.stringContaining('Your report is ready.'),
+      sourceWarnings: [expect.stringContaining('full report did not open')],
+    })]);
+    expect(storedStatus).toBe('researching');
+  });
+
+  it('reads a report by its title once a same-title card has left the page', async () => {
+    document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
+    document.querySelector('#second')!.addEventListener('click', () => panel('Findings of the latest report.', link));
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await start('researching', false, Date.now());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(captures()).toHaveLength(0);
+    document.querySelector('#first')!.closest('model-response')!.remove();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(captures()).toEqual([expect.objectContaining({
+      domMarkdown: expect.stringContaining('Findings of the latest report.'), domCitations: [expect.objectContaining({ url: 'https://example.com/used' })],
+    })]);
+  });
+
+  it.each(['a unique title', 'a same-title card that names its panel'])('waits for a loading panel of %s without clicking the card', async (kind) => {
+    document.body.innerHTML = (kind === 'a unique title' ? '' : answerWithCard('first')) + answerWithCard('second');
+    panel('The full research findings are in this panel.', link, 'latest-panel');
+    const card = document.querySelector('#second')!;
+    card.setAttribute('aria-controls', 'latest-panel');
+    const click = vi.fn();
+    card.addEventListener('click', click);
+    const body = document.querySelector('#extended-response-markdown-content')!;
+    body.setAttribute('aria-busy', 'true');
+    setTimeout(() => body.setAttribute('aria-busy', 'false'), 6000);
+    await start('researching', false, Date.now());
+    await vi.advanceTimersByTimeAsync(15_000);
     expect(click).not.toHaveBeenCalled();
+    expect(captures()).toEqual([expect.objectContaining({ domMarkdown: expect.stringContaining('full research findings') })]);
   });
 
   it.each([
