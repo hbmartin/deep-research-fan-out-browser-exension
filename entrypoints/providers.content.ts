@@ -45,7 +45,7 @@ interface ActiveRun {
   /** The research card that was on the page before Send. */
   cardBaseline: HTMLIFrameElement | null;
   userMessageBaseline: ReadonlySet<HTMLElement>;
-  manualSetupRequired: boolean;
+  manualSetup?: 'detached' | 'required';
   timeoutActivity: TimeoutActivity;
   planApproval: PlanApprovalState;
   navigationReported: boolean;
@@ -103,12 +103,14 @@ const HOVER_COPY_VISIBILITY = { allowTransparent: true, ignoreAncestorOpacity: t
 const PAGE_QUOTA_REGION = '[role="alert"], [role="dialog"], dialog, [role="status"], [aria-live="assertive"], [aria-live="polite"]';
 const PAGE_QUOTA_TERMINAL = /(?:\b(?:reached|hit|exceeded)\b.{0,120}\b(?:limit|quota)\b|\b(?:limit|quota)\b.{0,60}\b(?:reached|exceeded)\b)/i;
 const USER_MESSAGE = '[data-message-author-role="user"], user-query, [data-test-id="user-query"], [data-testid*="user-message" i]';
+const USER_MESSAGE_LABELS = [
+  CHATGPT_RESEARCH_MENTION, '.sr-only', '[data-testid="deep-research-pill"]', '[data-test-id="deep-research-chip"]',
+].join(', ');
 const PAGE_QUOTA_EXCLUDED_REGION = `nav, aside, [role="navigation"], [contenteditable="true"], textarea, ${USER_MESSAGE}`;
 const PLAN_APPENDED_REPORT_MIN_CHARS = 1000;
 const MAX_REPORT_OPEN_ATTEMPTS = 3;
 const EXPORT_TIMEOUT_MS = 15_000;
 const SUBMISSION_TIMEOUT_MS = 15_000;
-const QUERY_LABEL_ALLOWANCE = 40;
 const CHAT_ALREADY_STARTED = 'A chat had already started in this tab and the run’s query could not be verified. Start a fresh run, or export this chat from the provider tab.';
 const UNVERIFIED_SEND = 'The query could not be verified yet. The extension will keep watching this tab.';
 const SEND_NOT_RECORDED = 'The Send could not be recorded, so the query was not sent. Check the draft and send it from the provider tab.';
@@ -141,7 +143,10 @@ function applyProviderState(run: ActiveRun, snapshot: ProviderSnapshot): void {
   if (isTerminalProviderStatus(snapshot.status)) stopRun(run);
 }
 
-async function report(status: ProviderRunStatus, detail?: string, submittedAt?: number, reason?: ContentStateReason, grokExpert?: boolean): Promise<void> {
+async function report(
+  status: ProviderRunStatus, detail?: string, submittedAt?: number, reason?: ContentStateReason,
+  options?: { grokExpert?: boolean; signal?: AbortSignal },
+): Promise<void> {
   if (!active) return;
   const run = active;
   assertCurrent(run);
@@ -155,9 +160,9 @@ async function report(status: ProviderRunStatus, detail?: string, submittedAt?: 
   await run.reporter.report({
     type: 'content:state', runId: run.id, provider: run.adapter.id,
     status, detail, submittedAt: reportSubmittedAt, reason, conversationKey,
-    ...(grokExpert ? { grokExpert } : {}),
-  });
-  if (reason === 'provider_navigation') {
+    ...(options?.grokExpert ? { grokExpert: true } : {}),
+  }, options?.signal);
+  if (reason === 'provider_navigation' || reason === 'automatic_send_blocked') {
     const page = classifyProviderPage(location.href, run.adapter.id);
     run.navigationReported = page.kind !== 'conversation'
       || Boolean(run.conversationKey && !conversationKeysMatch(run.conversationKey, page.key, run.adapter.id));
@@ -167,7 +172,7 @@ async function report(status: ProviderRunStatus, detail?: string, submittedAt?: 
 
 function requireFreshRun(run: ActiveRun): void {
   // Let the coordinator check whether the previous document recorded a Send.
-  run.manualSetupRequired = true;
+  run.manualSetup = 'required';
   reportEventually('manual_required', CHAT_ALREADY_STARTED, undefined, 'fresh_run_required');
 }
 
@@ -729,74 +734,89 @@ async function checkLaunch(adapter: ProviderAdapter, invalidated: AbortSignal, u
   return { ...result, detail: restored ? detail : `${detail} ${MODEL_NOT_RESTORED}`, steps };
 }
 
+async function stopBeforeSend(
+  run: ActiveRun, modelPicker: ChatGptModelPicker, detail: string, reason?: ContentStateReason, status: ProviderRunStatus = 'manual_required',
+): Promise<void> {
+  if (run.stopped) return;
+  if (status === 'manual_required') run.manualSetup = reason === 'provider_navigation' ? 'detached' : 'required';
+  const restored = await modelPicker.restore(AbortSignal.any([run.abort.signal, AbortSignal.timeout(MODEL_RESTORE_TIMEOUT_MS)]));
+  if (active !== run || run.stopped) return;
+  const message = detail.replace(` ${MODEL_NOT_RESTORED}`, '');
+  reportEventually(status, restored ? message : `${message} ${MODEL_NOT_RESTORED}`, undefined, reason);
+}
+
 async function automate(
   run: ActiveRun, record: RecordLaunchStep, signal: AbortSignal, modelPicker: ChatGptModelPicker, launchDeadline?: number,
-): Promise<void> {
+): Promise<boolean> {
   const { adapter } = run;
+  const timedOut = () => signal.aborted || (launchDeadline !== undefined && Date.now() >= launchDeadline);
   const assertLaunch = () => {
     signal.throwIfAborted();
-    if (launchDeadline !== undefined && Date.now() >= launchDeadline) throw new Error('Provider setup timed out.');
-  };
-  /** Ends setup without a Send and puts back a model that setup changed. */
-  const stopBeforeSend = async (detail: string, reason?: ContentStateReason) => {
-    run.manualSetupRequired = true;
-    const restored = await modelPicker.restore(AbortSignal.any([run.abort.signal, AbortSignal.timeout(MODEL_RESTORE_TIMEOUT_MS)]));
-    reportEventually('manual_required', restored ? detail : `${detail} ${MODEL_NOT_RESTORED}`, undefined, reason);
+    if (timedOut()) throw new Error('Provider setup timed out.');
   };
   assertLaunch();
   // Setup chooses Grok's mode again, so an earlier pass's Expert query no longer describes the draft.
   run.submittedQuery = run.baseQuery;
-  if (run.status === 'pending') await report('opening');
-  if (run.status !== 'setting_mode') await report('awaiting_ready');
+  if (run.status === 'pending') await report('opening', undefined, undefined, undefined, { signal });
+  if (run.status !== 'setting_mode') await report('awaiting_ready', undefined, undefined, undefined, { signal });
   assertLaunch();
   const preparation = await prepareLaunch(adapter, run.baseQuery, signal, record, {
     dryRun: false,
     async reportPhase(status, grokExpert) {
       assertLaunch();
       if (status === 'submitting') run.submittedQuery = grokExpert ? grokExpertQuery(run.baseQuery) : run.baseQuery;
-      if (run.status !== status) await report(status, undefined, undefined, undefined, grokExpert);
+      if (run.status !== status) await report(status, undefined, undefined, undefined, { grokExpert, signal });
     },
   }, modelPicker);
   assertCurrent(run);
   assertLaunch();
   if (!preparation.ready) {
     record({ stage: 'result', outcome: 'blocked' });
-    if (preparation.status !== 'manual_required') return report(preparation.status, preparation.detail);
-    if (preparation.freshRunRequired) { requireFreshRun(run); return; }
-    run.manualSetupRequired = true;
-    beginMonitoring();
     // After a detour, the coordinator resumes setup when the tab is back on the new chat.
-    reportEventually('manual_required', preparation.detail, undefined, preparation.navigatedAway && 'provider_navigation');
-    return;
+    const reason = preparation.freshRunRequired ? 'fresh_run_required' : preparation.navigatedAway ? 'provider_navigation' : undefined;
+    await stopBeforeSend(run, modelPicker, preparation.detail, reason, preparation.status);
+    return false;
   }
-  const { composer, submit } = preparation;
+  const { composer, submit, researchMode } = preparation;
   const page = classifyProviderPage(location.href, adapter.id);
-  if (page.kind === 'conversation') { requireFreshRun(run); return; }
   if (page.kind !== 'entry') {
-    await stopBeforeSend(`Return to the new ${adapter.label} chat to continue setup.`, 'provider_navigation');
-    return;
+    record({ stage: 'result', outcome: 'blocked' });
+    await (page.kind === 'conversation'
+      ? stopBeforeSend(run, modelPicker, CHAT_ALREADY_STARTED, 'fresh_run_required')
+      : stopBeforeSend(run, modelPicker, `Return to the new ${adapter.label} chat to continue setup.`, 'provider_navigation'));
+    return false;
   }
   // Record the Send before clicking. A detour that outran this report would resume setup and send the query twice.
-  const recorded = await report(run.status, undefined, undefined, 'submission_attempted').then(() => true, () => false);
-  if (active !== run || run.stopped) return;
-  if (!recorded) {
-    record({ stage: 'result', outcome: 'blocked' });
-    await stopBeforeSend(SEND_NOT_RECORDED);
-    return;
+  const recorded = await report('submitting', undefined, undefined, 'submission_attempted', { signal }).then(() => true, () => false);
+  if (active !== run || run.stopped) return false;
+  const blockSend = async (detail: string) => {
+    const expired = timedOut();
+    record({ stage: 'result', outcome: expired ? 'timed_out' : 'blocked' });
+    await stopBeforeSend(run, modelPicker, expired ? SETUP_TIMED_OUT : detail, 'automatic_send_blocked');
+    return false;
+  };
+  if (!recorded || run.status !== 'submitting' || run.submission !== 'attempted') {
+    return blockSend(SEND_NOT_RECORDED);
   }
-  // The page can change while the report is in flight, and this run will not be set up again.
-  const timedOut = signal.aborted || (launchDeadline !== undefined && Date.now() >= launchDeadline);
-  if (timedOut || classifyProviderPage(location.href, adapter.id).kind !== 'entry' || !composer.isConnected
-    || !draftMatches(composer, run.submittedQuery) || (submit && !submit.isConnected)) {
-    record({ stage: 'result', outcome: timedOut ? 'timed_out' : 'blocked' });
-    await stopBeforeSend(timedOut ? SETUP_TIMED_OUT : 'The page changed before Send. Check the draft and send it from the provider tab.');
-    return;
-  }
+  const { selectors } = adapter;
+  const currentControls = () => classifyProviderPage(location.href, adapter.id).kind === 'entry'
+    && run.status === 'submitting' && run.submission === 'attempted'
+    && findElement([...selectors.composer, ...selectors.composerFallback ?? []]) === composer
+    && !composer.closest('[inert]')
+    && draftMatches(composer, run.submittedQuery)
+    && (!submit || (findElement(selectors.submitButton) === submit && !submit.closest('[inert]') && !submit.matches(':disabled')));
+  const pageChanged = 'The page changed before Send. Check the draft and send it from the provider tab.';
+  if (timedOut() || !currentControls()) return blockSend(pageChanged);
+  const modeReady = researchMode === 'grok-expert' ? !!findElement(GROK_EXPERT_SELECTED)
+    : !!findElement(selectors.modeConfirmed) || (adapter.confirmModeInMenu && await confirmResearchMode(adapter, signal, record));
+  assertCurrent(run);
+  if (timedOut() || !currentControls()) return blockSend(pageChanged);
+  if (!modeReady) return blockSend(`${researchMode === 'grok-expert' ? 'Grok Expert' : 'Deep research'} mode changed before Send. Select it before sending.`);
   markSubmissionAttempted(run);
   record({ stage: 'result', outcome: 'ready_to_send' });
   if (submit) submit.click();
   else submitWithEnter(composer);
-  await confirmSubmission(run, record);
+  return true;
 }
 
 function markSubmissionAttempted(run: ActiveRun): void {
@@ -819,13 +839,14 @@ function comparableText(value: string): string {
   return value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
-/** A short label may sit beside the query, but a longer question that only contains it is a different one. */
-function showsQuery(shown: string, query: string): boolean {
+function showsQuery(body: HTMLElement, query: string): boolean {
+  const shown = visibleMessageText(body, USER_MESSAGE_LABELS);
   const text = comparableText(shown);
-  // A rendered numbered list drops its numerals.
-  const wanted = [query, query.replace(/^[ \t]*\d+[.)][ \t]+/gm, '')].map(comparableText);
-  if (!wanted[0]) return normalizeVisibleText(shown.normalize('NFC')) === normalizeVisibleText(query.normalize('NFC'));
-  return wanted.some((item) => item && text.includes(item) && text.length <= item.length + QUERY_LABEL_ALLOWANCE);
+  const wanted = comparableText(query);
+  if (!wanted) return normalizeVisibleText(shown.normalize('NFC')) === normalizeVisibleText(query.normalize('NFC'));
+  if (text === wanted) return true;
+  // Ordered-list markers are rendered by the browser, outside the list item's text.
+  return !!text && !!body.querySelector('ol > li') && text === comparableText(query.replace(/^[ \t]*\d+[.)][ \t]+/gm, ''));
 }
 
 /** Verify the specific user turn before adopting provider activity or a response. */
@@ -835,7 +856,7 @@ function submissionEvidence(run: ActiveRun): HTMLElement | null {
   const query = run.submittedQuery;
   if (!normalizeVisibleText(query)) return null;
   const editor = findElement([...adapter.selectors.composer, ...adapter.selectors.composerFallback ?? []]);
-  if (editor && showsQuery(currentText(editor), query)) return null;
+  if (editor && draftMatches(editor, query)) return null;
 
   const card = adapter.id === 'chatgpt' ? latestChatGptCard() : null;
   const latestResponse = candidateResponseRoots(adapter).at(-1) ?? null;
@@ -847,7 +868,7 @@ function submissionEvidence(run: ActiveRun): HTMLElement | null {
   const turn = reply ? messages.findLast((message) => !message.contains(reply) && precedes(message, reply)) : messages.at(-1);
   if (!turn || run.userMessageBaseline.has(turn)) return null;
   const body = adapter.id === 'gemini' ? turn.querySelector<HTMLElement>('.query-text') ?? turn : turn;
-  if (!showsQuery(visibleMessageText(body, CHATGPT_RESEARCH_MENTION), query)) return null;
+  if (!showsQuery(body, query)) return null;
   if (latestCard || isNewFinalResponse(latestResponse, run.finalResponseBaseline)) return turn;
   // Global controls can belong to a newer, unanswered turn.
   return turn === messages.at(-1) && (stop || plan) ? turn : null;
@@ -857,14 +878,14 @@ function submissionEvidence(run: ActiveRun): HTMLElement | null {
 function confirmLateSubmission(run: ActiveRun): boolean {
   if (!run.submissionAttempted) return false;
   if (!submissionEvidence(run)) return false;
-  if (run.submission === 'pending') reportEventually(run.status, undefined, undefined, 'submission_attempted');
+  if (run.submission === 'pending') reportEventually(run.manualSetup ? 'manual_required' : run.status, undefined, undefined, 'submission_attempted');
   reportEventually('researching', undefined, Date.now(), 'submission_confirmed');
   return true;
 }
 
 async function confirmSubmission(run: ActiveRun, record?: RecordLaunchStep): Promise<void> {
   if (run.submission === 'pending') {
-    reportEventually(run.status, undefined, undefined, 'submission_attempted');
+    reportEventually(run.manualSetup ? 'manual_required' : run.status, undefined, undefined, 'submission_attempted');
   }
   const submitted = await waitFor(() => submissionEvidence(run), SUBMISSION_TIMEOUT_MS, run.abort.signal);
   assertCurrent(run);
@@ -1099,6 +1120,8 @@ function grokSourcesControl(root: HTMLElement): HTMLElement | null {
 
 const GEMINI_COMPLETED_CARD = 'immersive-entry-chip gem-processing-card.completed';
 const GEMINI_REPORT_BODY = '#extended-response-markdown-content';
+// Each ambiguous title can also carry an ID that both cards used for this panel.
+const ambiguousGeminiPanels = new WeakMap<HTMLElement, Map<string, string | undefined>>();
 
 /** Another report on the page has the same title, and a panel shows only its title. */
 class GeminiReportAmbiguousError extends Error {
@@ -1129,24 +1152,40 @@ function geminiPanelIds(card: HTMLElement): string[] {
     .flatMap((control) => control?.getAttribute('aria-controls')?.trim().split(/\s+/).filter(Boolean) ?? []);
 }
 
-/** The visible panel that shows this card's report, loaded or not. */
-function geminiReportPanel(card: HTMLElement): HTMLElement | null {
-  if (!card.isConnected) return null;
-  const title = geminiCardTitle(card);
-  if (!title) return null;
-  const peers = geminiSameTitleCards(card);
-  // A title cannot tell two same-title reports apart, so the card has to name its panel.
-  const panelIds = peers.length ? geminiPanelIds(card).filter((id) => !peers.some((other) => geminiPanelIds(other).includes(id))) : undefined;
-  const panels = [...document.querySelectorAll<HTMLElement>('deep-research-immersive-panel')].filter((panel) => (
-    !isEffectivelyHidden(panel) && (!panelIds || (panelIds.includes(panel.id) && document.getElementById(panel.id) === panel))
-    && [...panel.querySelectorAll('h2, [role="heading"][aria-level="2"]')]
-      .some((heading) => !heading.closest(GEMINI_REPORT_BODY) && normalizeActivityText(heading.textContent ?? '') === title)
-  ));
-  return panels.length === 1 ? panels[0]! : null;
+function geminiPanelHasTitle(panel: HTMLElement, title: string): boolean {
+  return [...panel.querySelectorAll('h2, [role="heading"][aria-level="2"]')]
+    .some((heading) => !heading.closest(GEMINI_REPORT_BODY) && normalizeActivityText(heading.textContent ?? '') === title);
 }
 
-function geminiReportBody(card: HTMLElement): HTMLElement | null {
-  const body = geminiReportPanel(card)?.querySelector<HTMLElement>(`${GEMINI_REPORT_BODY}[aria-busy="false"]`);
+/** An explicit link identifies a panel even while its heading and report are loading. */
+function geminiReportPanel(card: HTMLElement, title: string): { panel: HTMLElement | null; ambiguous: boolean } {
+  const peers = geminiSameTitleCards(card);
+  const peerPanelIds = new Set(peers.flatMap(geminiPanelIds));
+  const panelIds = geminiPanelIds(card);
+  const panels = [...document.querySelectorAll<HTMLElement>('deep-research-immersive-panel')]
+    .filter((panel) => !isEffectivelyHidden(panel));
+  const titled = panels.filter((panel) => geminiPanelHasTitle(panel, title));
+  if (peers.length) {
+    for (const panel of panels) {
+      if (!titled.includes(panel) && !peerPanelIds.has(panel.id)) continue;
+      const titles = ambiguousGeminiPanels.get(panel) ?? new Map<string, string | undefined>();
+      const sharedId = panelIds.includes(panel.id) && peerPanelIds.has(panel.id) ? panel.id : titles.get(title);
+      titles.set(title, sharedId);
+      ambiguousGeminiPanels.set(panel, titles);
+    }
+  }
+  // A same-title panel can stay open after its own card is removed from the conversation.
+  const wasAmbiguous = (panel: HTMLElement) => ambiguousGeminiPanels.get(panel)?.has(title);
+  const candidates = panelIds.length || peers.length
+    ? panels.filter((panel) => panelIds.includes(panel.id) && !peerPanelIds.has(panel.id)
+      && ambiguousGeminiPanels.get(panel)?.get(title) !== panel.id && document.getElementById(panel.id) === panel)
+    : titled.filter((panel) => !wasAmbiguous(panel));
+  return { panel: candidates.length === 1 ? candidates[0]! : null, ambiguous: peers.length > 0 || titled.some(wasAmbiguous) };
+}
+
+function geminiReportBody(panel: HTMLElement | null | undefined, title: string): HTMLElement | null {
+  if (!panel || !geminiPanelHasTitle(panel, title)) return null;
+  const body = panel.querySelector<HTMLElement>(`${GEMINI_REPORT_BODY}[aria-busy="false"]`);
   return body?.querySelector('h1, h2, p') ? body : null;
 }
 
@@ -1154,15 +1193,17 @@ function geminiReportBody(card: HTMLElement): HTMLElement | null {
 function readGeminiReport(root: HTMLElement, card: HTMLElement, signal: AbortSignal): Promise<ReportRead> {
   const read = geminiReportReadTail.then(async () => {
     signal.throwIfAborted();
-    if (!geminiCardTitle(card)) throw new Error('Gemini’s completed research card has no title.');
-    const currentBody = () => geminiCompletedCard(root) === card ? geminiReportBody(card) : null;
-    // Only a same-title report that is on the page now makes a failed read ambiguous.
-    const failure = (message: string) => geminiSameTitleCards(card).length ? new GeminiReportAmbiguousError() : new Error(message);
+    const title = geminiCardTitle(card);
+    if (!title) throw new Error('Gemini’s completed research card has no title.');
+    const cardIsCurrent = () => card.isConnected && geminiCompletedCard(root) === card && geminiCardTitle(card) === title;
+    const currentPanel = () => cardIsCurrent() ? geminiReportPanel(card, title) : undefined;
+    const currentBody = () => geminiReportBody(currentPanel()?.panel, title);
+    const failure = (message: string) => currentPanel()?.ambiguous ? new GeminiReportAmbiguousError() : new Error(message);
     let opened = currentBody();
-    if (!opened && geminiCompletedCard(root) === card) {
+    if (!opened && cardIsCurrent()) {
       // A click on a card whose panel is open can close it, so a panel that is still loading is left alone.
       // Only this card is clicked. It may name its panel only once the panel is open.
-      if (!geminiReportPanel(card)) card.click();
+      if (!currentPanel()?.panel) card.click();
       opened = await waitFor(currentBody, 5000, signal);
     }
     signal.throwIfAborted();
@@ -1491,14 +1532,14 @@ function inspectUnverifiedRun(run: ActiveRun, { kind }: ProviderPageIdentity): v
   if (kind === 'conversation' && !run.submissionAttempted) {
     requireFreshRun(run);
   } else if (kind === 'unsupported') {
-    if (!run.navigationReported) {
+    if (!run.navigationReported && !run.reporter.pending) {
       reportEventually('manual_required', `Return to the ${adapter.label} chat to continue.`, undefined, 'provider_navigation');
     }
   } else {
     run.navigationReported = false;
     if (findTrustedPageQuotaNotice(adapter, candidateResponseRoots(adapter))) {
       reportEventually('quota_exhausted', `${adapter.label} deep research limit reached.`);
-    } else if (!confirmLateSubmission(run) && run.submission === 'attempted' && run.status === 'submitting') {
+    } else if (!confirmLateSubmission(run) && !run.reporter.pending && run.submission === 'attempted' && run.status === 'submitting') {
       // Nothing else is waiting on this Send, so the run would stay here without asking for attention.
       reportEventually('manual_required', UNVERIFIED_SEND);
     }
@@ -1826,7 +1867,7 @@ function stopRun(run: ActiveRun): void {
 
 function runAutomation(run: ActiveRun, launchDeadline?: number): Promise<void> {
   // A repeated start waits for the setup in progress, so the provider's tab stays in front until it ends.
-  if (!run.automation && !run.submissionAttempted && !run.manualSetupRequired && !run.stopped && !run.captureSent
+  if (!run.automation && !run.submissionAttempted && !run.manualSetup && !run.stopped && !run.captureSent
     && isSetupProviderStatus(run.status)) {
     run.automation = traceAutomation(run, launchDeadline).finally(() => {
       run.automation = undefined;
@@ -1842,17 +1883,33 @@ async function traceAutomation(run: ActiveRun, launchDeadline?: number): Promise
   const deadline = new AbortController();
   const timer = launchDeadline === undefined ? undefined : setTimeout(() => deadline.abort(), Math.max(0, launchDeadline - Date.now()));
   record({ stage: 'attachment', outcome: 'found' });
-  try { await automate(run, record, AbortSignal.any([run.abort.signal, deadline.signal]), modelPicker, launchDeadline); }
+  let clicked = false;
+  try {
+    clicked = await automate(run, record, AbortSignal.any([run.abort.signal, deadline.signal]), modelPicker, launchDeadline);
+    if (clicked) await confirmSubmission(run, record);
+  }
   catch (error) {
     const timedOut = deadline.signal.aborted || (launchDeadline !== undefined && Date.now() >= launchDeadline);
     record({ stage: 'result', outcome: run.abort.signal.aborted ? 'stopped' : timedOut ? 'timed_out' : 'failed' });
-    const restored = run.stopped || run.submissionAttempted
-      || await modelPicker.restore(AbortSignal.any([run.abort.signal, AbortSignal.timeout(MODEL_RESTORE_TIMEOUT_MS)]));
-    if (active === run && !run.stopped && !(error instanceof ContentMessageError)) {
-      run.manualSetupRequired = true;
-      const detail = timedOut ? SETUP_TIMED_OUT
-        : 'Automatic setup could not finish. Check the provider tab before sending.';
-      reportEventually('manual_required', restored ? detail : `${detail} ${MODEL_NOT_RESTORED}`);
+    if (active === run && !run.stopped) {
+      if (clicked) {
+        if (!(error instanceof ContentMessageError)) reportEventually('manual_required', UNVERIFIED_SEND);
+      } else if (error instanceof ContentMessageError && run.submissionAttempted) {
+        const restored = await modelPicker.restore(AbortSignal.any([run.abort.signal, AbortSignal.timeout(MODEL_RESTORE_TIMEOUT_MS)]));
+        if (!restored && active === run && run.status === 'submitting') {
+          reportEventually('manual_required', `${UNVERIFIED_SEND} ${MODEL_NOT_RESTORED}`);
+        }
+      } else {
+        const page = classifyProviderPage(location.href, run.adapter.id);
+        if (!timedOut && !run.submissionAttempted && page.kind === 'conversation') {
+          await stopBeforeSend(run, modelPicker, CHAT_ALREADY_STARTED, 'fresh_run_required');
+        } else if (!timedOut && !run.submissionAttempted && page.kind === 'unsupported') {
+          await stopBeforeSend(run, modelPicker, `Return to the new ${run.adapter.label} chat to continue setup.`, 'provider_navigation');
+        } else {
+          const detail = timedOut ? SETUP_TIMED_OUT : 'Automatic setup could not finish. Check the provider tab before sending.';
+          await stopBeforeSend(run, modelPicker, detail, 'automatic_send_blocked');
+        }
+      }
     }
     if (!timedOut) throw error;
   }
@@ -1865,7 +1922,8 @@ async function traceAutomation(run: ActiveRun, launchDeadline?: number): Promise
 function observeManualSend(event: MouseEvent | KeyboardEvent): void {
   const run = active;
   if (!event.isTrusted || !run || run.stopped || run.captureSent || run.automation
-    || run.status !== 'manual_required' || hasVerifiedSubmission(run) || run.submission === 'fresh_run_required'
+    || (run.status !== 'manual_required' && run.manualSetup !== 'required')
+    || hasVerifiedSubmission(run) || run.submission === 'fresh_run_required'
     || classifyProviderPage(location.href, run.adapter.id).kind !== 'entry' || !(event.target instanceof Node)) return;
   const { selectors } = run.adapter;
   const composer = findElement([...selectors.composer, ...selectors.composerFallback ?? []]);
@@ -1889,18 +1947,16 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
     if (active.stopped) {
       active = undefined;
     } else {
-      if (!event.resumeOnly && isSetupProviderStatus(event.status) && active.status === 'manual_required'
-        && active.submittedAt === undefined && !active.submissionAttempted) {
-        active.manualSetupRequired = false;
-      }
-      if (!event.resumeOnly && isSetupProviderStatus(event.status) && !active.submissionAttempted) {
+      if (!event.resumeOnly && isSetupProviderStatus(event.status) && !active.submissionAttempted
+        && active.manualSetup !== 'required') {
+        if (active.status === 'manual_required' && active.submittedAt === undefined) active.manualSetup = undefined;
         applyProviderState(active, { status: event.status, submittedAt: event.submittedAt,
           researchTimedOutAt: event.researchTimedOutAt, conversationKey: event.conversationKey });
       }
       active.conversationKey ??= normalizeConversationKey(event.conversationKey, active.adapter.id);
       observeConversation(active);
       beginMonitoring();
-      if (event.resumeOnly || active.submissionAttempted || active.manualSetupRequired) return;
+      if (event.resumeOnly || active.submissionAttempted || active.manualSetup) return;
       await runAutomation(active, event.launchDeadline);
       return;
     }
@@ -1950,7 +2006,6 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
     submissionAttempted: submission === 'attempted' || (!setup && verified),
     cardBaseline: null,
     userMessageBaseline: new Set(),
-    manualSetupRequired: false,
     timeoutActivity: { phase: 'hydrating' },
     planApproval: { guards: [] },
     navigationReported: false,

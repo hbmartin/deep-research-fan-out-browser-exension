@@ -546,6 +546,7 @@ describe('submission recovery', () => {
 
   it.each([
     ['ends differently', 'Paris?', 'Tokyo?'],
+    ['adds a short instruction', 'Paris? Do not include Europe.', 'Paris?'],
     ['only contains the query', 'Paris? Then compare it with the earlier findings and explain every difference in detail.', 'Paris?'],
   ])('rejects a long turn that %s', async (_name, shown, requested) => {
     const prefix = 'Compare the findings based on the evidence. '.repeat(7);
@@ -560,8 +561,9 @@ describe('submission recovery', () => {
   it.each([
     ['rendered its Markdown', '**Compare** the `evidence`:\n- first source\n1. Rank them\n2. Explain why',
       '<p><strong>Compare</strong> the <code>evidence</code>:</p><ul><li>first source</li></ul><ol><li>Rank them</li><li>Explain why</li></ol>'],
-    ['added short labels', query, '<span>You said:</span><p>Research topic</p><p>Compare the evidence</p><span>Deep research</span>'],
+    ['added marked labels', query, '<span class="sr-only">You said:</span><p>Research topic</p><p>Compare the evidence</p><span data-testid="deep-research-pill">Deep research</span>'],
     ['changed its punctuation', 'Is it “Paris” — or not?', 'Is it "Paris" - or not?'],
+    ['changed only punctuation at the end', 'Research Paris?', 'Research Paris!'],
   ])('confirms a turn whose provider %s', async (_name, requested, shown) => {
     page(researchOn + userMessage(shown) + stop, 'claude');
     stored = { status: 'submitting', submission: 'attempted' };
@@ -617,6 +619,18 @@ describe('submission recovery', () => {
     expect(recorded).toEqual(['attempted']);
   });
 
+  it('leaves Send alone when research mode clears during acknowledgement', async () => {
+    const { send } = page(researchOn, 'claude');
+    reject = (message) => {
+      if (message.reason === 'submission_attempted') document.querySelector('[aria-pressed="true"]')!.setAttribute('aria-pressed', 'false');
+      return undefined;
+    };
+    await launch('claude');
+    expect(send).not.toHaveBeenCalled();
+    expect(stored).toEqual({ status: 'manual_required', submission: 'attempted' });
+    expect(messages).toContainEqual(expect.objectContaining({ detail: expect.stringContaining('mode changed before Send') }));
+  });
+
   it('does not send when the Send cannot be recorded first', async () => {
     const { send } = page(researchOn, 'claude');
     reject = (message) => (message.reason === 'submission_attempted' ? 'conversation_mismatch' : undefined);
@@ -632,16 +646,58 @@ describe('submission recovery', () => {
     const { send } = page(researchOn, 'claude');
     const respond = vi.mocked(browser.runtime.sendMessage).getMockImplementation() as unknown as (value: unknown) => Promise<unknown>;
     vi.mocked(browser.runtime.sendMessage).mockImplementation(async (value: unknown) => {
+      const response = await respond(value);
       if ((value as { reason?: string }).reason === 'submission_attempted') await new Promise((resolve) => setTimeout(resolve, 6000));
-      return respond(value);
+      return response;
     });
     await attach(ADAPTERS.claude.entryUrl);
     const result = start({ status: 'setting_mode', submission: 'pending', resumeOnly: false, awaitLaunch: true, launchDeadline: Date.now() + 5000 });
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(5_000);
     await result;
     expect(send).not.toHaveBeenCalled();
     expect(stored).toEqual({ status: 'manual_required', submission: 'attempted' });
     expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', detail: expect.stringContaining('timed out') }));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(send).not.toHaveBeenCalled();
+    expect(stored).toEqual({ status: 'manual_required', submission: 'attempted' });
+  });
+
+  it.each(['lost connection', 'missing reply'])('recovers through a manual Send after a %s at the Send record', async (failure) => {
+    const { composer, send } = page(researchOn, 'claude');
+    const respond = vi.mocked(browser.runtime.sendMessage).getMockImplementation() as unknown as (value: unknown) => Promise<unknown>;
+    const failed = vi.fn();
+    let acknowledgeAttention: (() => void) | undefined;
+    vi.mocked(browser.runtime.sendMessage).mockImplementation(async (value: unknown) => {
+      const message = value as RuntimeRequest;
+      if (message.type === 'content:state' && message.reason === 'submission_attempted' && message.status === 'submitting') {
+        failed();
+        if (failure === 'lost connection') throw new Error('Message port closed.');
+        return new Promise(() => undefined);
+      }
+      const response = await respond(value);
+      if (failure === 'missing reply' && message.type === 'content:state' && message.reason === 'automatic_send_blocked') {
+        return new Promise<unknown>((resolve) => { acknowledgeAttention = () => resolve(response); });
+      }
+      return response;
+    });
+    const dispatch = await attachWithEvents(ADAPTERS.claude.entryUrl);
+    const result = start({ status: 'setting_mode', submission: 'pending', resumeOnly: false, awaitLaunch: true, launchDeadline: Date.now() + 5_000 });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await result;
+    expect(failed).toHaveBeenCalledTimes(failure === 'lost connection' ? 3 : 1);
+    expect(send).not.toHaveBeenCalled();
+    expect(stored).toEqual({ status: 'manual_required', submission: 'pending' });
+    await start({ status: 'setting_mode', submission: 'pending', resumeOnly: false });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(send).not.toHaveBeenCalled();
+    dispatch(new MouseEvent('click'), document.querySelector('#send')!);
+    composer.replaceChildren();
+    moveTo(chat);
+    add(userMessage(query) + stop);
+    // Manual Send must be observed even before the attention state reaches the content script.
+    acknowledgeAttention?.();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(stored).toEqual({ status: 'researching', submission: 'confirmed' });
   });
 
   it('records a manual Send again when its first report was refused', async () => {
@@ -669,7 +725,7 @@ describe('submission recovery', () => {
   it('accepts a new research card while the composer holds a follow-up', async () => {
     const { composer } = page('<span data-testid="deep-research-pill" style="position:fixed"></span>', 'chatgpt');
     document.querySelector('#send')!.addEventListener('click', () => {
-      composer.textContent = 'A note for later';
+      composer.textContent = `${query}\nAdd a chart`;
       moveTo('https://chatgpt.com/c/ours');
       add(`<div data-message-author-role="user">${query}<span contenteditable="false" app-mention-name="deep-research" app-mention-path="app://connector_openai_deep_research">Deep research</span></div>`);
       const card = document.createElement('iframe');
@@ -889,6 +945,17 @@ describe('ChatGPT model switch', () => {
     expect(state).toEqual({ model: 'Astra', level: 2 });
     expect(send).not.toHaveBeenCalled();
     expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', detail: expect.not.stringContaining('Choose your usual model') }));
+  });
+
+  it.each([true, false])('restores the model or warns when Send never appears: %s', async (restores) => {
+    const { send, state } = modelPicker({ raisesEffort: () => restores });
+    document.querySelector('#send')!.remove();
+    await launch('chatgpt');
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(send).not.toHaveBeenCalled();
+    expect(state.level).toBe(restores ? 2 : 0);
+    expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', detail: restores
+      ? 'The send control was unavailable. Send the pre-filled query manually.' : expect.stringContaining('Choose your usual model again.') }));
   });
 
   it.each([false, true])('puts the model back after a setup check when choosing a model closes the picker: %s', async (closesOnChoice) => {
