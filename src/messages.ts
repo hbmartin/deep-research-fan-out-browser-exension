@@ -67,6 +67,8 @@ export type BackgroundEvent = { type: 'runs:changed'; runs: Run[] } | {
   provider: ProviderId;
   query: string;
   appendString: string;
+  /** The stored query, which can include an instruction that setup added. */
+  submittedQuery?: string;
   geminiAutoApprove: boolean;
   completionDebounceMs: number;
   resumeOnly: boolean;

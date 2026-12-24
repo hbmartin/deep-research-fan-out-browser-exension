@@ -12,6 +12,11 @@ function addChatGptPlan() {
   el('research').append(frame);
 }
 if (provider === 'chatgpt' && location.pathname === '/c/manual-plan') addChatGptPlan();
+const stopControl = '<button data-testid="stop-button" aria-label="Stop response">Stop</button>';
+if (provider === 'claude' && location.pathname === '/chat/reloaded') {
+  el('research').innerHTML = '<div data-testid="user-message"></div>' + stopControl;
+  el('research').firstChild.innerText = sessionStorage.getItem('sent');
+}
 
 let geminiCanSend = false;
 function syncGeminiSend() {
@@ -96,7 +101,7 @@ if (scenario === 'duplicated-sample' && provider === 'chatgpt') {
   editor.innerText = sample + sample;
 }
 if (provider === 'grok') setTimeout(() => editor.setAttribute('contenteditable', 'true'), 250);
-if (provider === 'grok' && ['supported', 'leftover-draft', 'stuck', 'completed-reports'].includes(scenario)) {
+if (provider === 'grok' && ['supported', 'leftover-draft', 'stuck', 'completed-reports', 'late-proof'].includes(scenario)) {
   el('model').insertAdjacentHTML('afterend', '<button id="deep" aria-label="DeepSearch" aria-pressed="false">DeepSearch</button>');
   el('deep').addEventListener('click', chooseResearch);
 }
@@ -164,7 +169,14 @@ el('send').addEventListener('click', () => {
   const text = mention ? editor.innerText.slice(0, -mention.innerText.length).trimEnd() : editor.innerText;
   state.sent.push({ text, mode: state.mode });
   editor.replaceChildren();
-  if (provider === 'chatgpt' && scenario === 'plan-start') {
+  if (provider === 'claude' && scenario === 'late-proof') {
+    sessionStorage.setItem('sent', text);
+    history.pushState(null, '', '/chat/reloaded');
+    setTimeout(() => location.reload(), 500);
+  } else if (provider === 'grok' && scenario === 'late-proof') {
+    history.pushState(null, '', '/c/slow-chat');
+    setTimeout(() => el('research').insertAdjacentHTML('beforeend', stopControl), 18_000);
+  } else if (provider === 'chatgpt' && scenario === 'plan-start') {
     history.pushState(null, '', '/c/fan-out-plan');
     addChatGptPlan();
   } else if (provider === 'claude' && scenario === 'completed-reports') {
@@ -229,6 +241,6 @@ el('send').addEventListener('click', () => {
       });
     });
   } else {
-    el('research').insertAdjacentHTML('beforeend', '<button data-testid="stop-button" aria-label="Stop response">Stop</button>');
+    el('research').insertAdjacentHTML('beforeend', stopControl);
   }
 });

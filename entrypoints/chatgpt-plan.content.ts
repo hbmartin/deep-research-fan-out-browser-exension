@@ -69,7 +69,9 @@ function readReportVersion(main: HTMLElement) {
   const snapshots = pages.map(createResponseSnapshot);
   const indexes = new Set(snapshots.flatMap(({ content }) => [...content.querySelectorAll(INLINE_CITATION)]
     .map((marker) => marker.getAttribute('data-citation-index')!)));
-  return { title, snapshots, indexes, signature: JSON.stringify([title, ...snapshots.map(({ content }) => content.innerHTML)]) };
+  return { title, snapshots, indexes,
+    // Controls in a finished report can keep changing their attributes, so compare only what would be saved.
+    signature: JSON.stringify([title, [...indexes], ...snapshots.map(({ content }) => contentToMarkdown(content))]) };
 }
 
 /** Recheck the body after opening Sources, which can change the report while links are loading. */

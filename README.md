@@ -35,9 +35,9 @@ Open **Local diagnostics** below the run history. Match the eight-character run 
 
 For a launch problem, choose a provider and select **Test provider setup**. The check opens a fresh tab, selects research mode when available, and verifies a built-in sample in the composer. If the provider restores a draft, select **Use a synced draft when present** to verify its text without replacing it. Every check stops before Send. Use the check ID to find its trace, or select **Open test tab** to inspect the provider. Launch traces show the adapter version, matched selectors, draft insertion outcomes and the stage that blocked submission.
 
-The browser briefly activates each provider tab during setup so its editor and Send control can load. Research runs in parallel after submission. A provider that is still loading waits for a later setup attempt. After 45 seconds, the extension stops setup actions in that tab and gives the next provider its turn.
+The browser briefly activates each provider tab during setup so its editor and Send control can load. Research runs in parallel after submission. A page that is still loading after eight seconds is set up only if it already responds to the extension. Otherwise it waits for a later attempt. After 45 seconds, the extension stops setup actions in that tab and gives the next provider its turn. ChatGPT can keep its turn for up to 10 more seconds while the extension puts back the model it changed.
 
-If setup finds an existing chat and cannot verify that it sent the run’s query, the extension asks you to start a fresh run. You can still export the existing conversation from the provider tab.
+If a chat is already open and no Send was recorded for the run, the extension asks you to start a fresh run. If the query was sent but the provider has not shown any activity yet, the extension keeps watching the tab and starts monitoring once it does. It never sends the query again. In both cases, **Copy current** and **Download current** export the chat that the provider tab shows.
 
 A research run replaces any text that the provider restored in the composer. Only **Test provider setup** leaves an existing draft in place.
 

@@ -210,7 +210,7 @@ async function restoreDetachedSetupPhase(runId: string, provider: ProviderId): P
   return (await mutateStoredRun(runId, (storedRun) => {
     const current = storedRun.providerRuns[provider];
     if (!current || isTerminalProviderStatus(current.status)) return;
-    if (current.status === 'manual_required' && current.detachedSetupStatus && current.submittedAt === undefined) {
+    if (current.status === 'manual_required' && current.detachedSetupStatus && submissionState(current) === 'pending') {
       const next = current.detachedSetupStatus;
       assertTransition(current.status, next);
       current.status = next;
@@ -330,9 +330,8 @@ function assertLaunchTime(deadline?: number): void {
   if (deadline !== undefined && Date.now() >= deadline) throw new Error('Provider setup kept the front tab for too long.');
 }
 
-async function ensureContentReceiver(tabId: number, provider: ProviderId, launchDeadline?: number): Promise<void> {
-  assertLaunchTime(launchDeadline);
-  const attached = await sendTabEvent(tabId, { type: 'content:ping', provider }).then(
+async function contentAnswers(tabId: number, provider: ProviderId): Promise<boolean> {
+  return sendTabEvent(tabId, { type: 'content:ping', provider }).then(
     (response) => (response as { ok?: unknown } | undefined)?.ok === true,
     (error: unknown) => {
       // A rejected application request is not evidence that the receiver is missing.
@@ -340,7 +339,16 @@ async function ensureContentReceiver(tabId: number, provider: ProviderId, launch
       return false;
     },
   );
-  if (attached) return;
+}
+
+/** One slow resource can keep a usable page loading. Its script answers once the document is ready. */
+async function isPageUsable(tab: Browser.tabs.Tab, tabId: number, provider: ProviderId): Promise<boolean> {
+  return isProviderUrl(tab.url, provider) && (tab.status !== 'loading' || await contentAnswers(tabId, provider).catch(() => false));
+}
+
+async function ensureContentReceiver(tabId: number, provider: ProviderId, launchDeadline?: number): Promise<void> {
+  assertLaunchTime(launchDeadline);
+  if (await contentAnswers(tabId, provider)) return;
   assertLaunchTime(launchDeadline);
   await injectContentScript(tabId, 'providers');
   await new Promise((resolve) => setTimeout(resolve, 100));
@@ -374,6 +382,7 @@ async function startContent(run: Run, provider: ProviderId, resumeOnly = false, 
       provider,
       query: run.query,
       appendString: providerRun.appendString,
+      submittedQuery: providerRun.submittedQuery,
       geminiAutoApprove: settings.geminiAutoApprove,
       completionDebounceMs: settings.providers[provider].completionDebounceMs,
       resumeOnly,
@@ -413,18 +422,20 @@ async function launchInForeground(run: Run, provider: ProviderId): Promise<void>
       await withTabInFront(pending.tabId, run.windowId, () => {
         const deadline = Date.now() + FOREGROUND_LAUNCH_TIMEOUT_MS;
         const setup = async () => {
-          const { url, status } = await waitForProviderPage(pending.tabId, provider);
+          const tab = await waitForProviderPage(pending.tabId, provider);
           assertLaunchTime(deadline);
-          if (status !== 'loading' && isProviderUrl(url, provider)) {
+          if (await isPageUsable(tab, pending.tabId, provider)) {
             const latest = await getRun(run.id);
             const providerRun = latest?.providerRuns[provider];
             if (latest && providerRun && isSetupProviderStatus(providerRun.status)) await startContent(latest, provider, false, deadline);
             return;
           }
           await traceLaunch(run.id, provider, false, [{ stage: 'attachment',
-            outcome: isProviderAuthenticationUrl(url, provider) ? 'login_required' : 'unavailable' }]);
+            outcome: isProviderAuthenticationUrl(tab.url, provider) ? 'login_required' : 'unavailable' }]);
         };
-        return withTimeout(setup(), FOREGROUND_LAUNCH_TIMEOUT_MS, 'Provider setup kept the front tab for too long.');
+        // After setup stops at the deadline, ChatGPT may still need to put its model back.
+        const holdMs = FOREGROUND_LAUNCH_TIMEOUT_MS + (provider === 'chatgpt' ? MODEL_RESTORE_TIMEOUT_MS + 2_000 : 0);
+        return withTimeout(setup(), holdMs, 'Provider setup kept the front tab for too long.');
       });
     });
   } catch (error) {
@@ -454,7 +465,7 @@ async function runLaunchCheck(provider: ProviderId, useExistingDraft: boolean): 
     if (isProviderAuthenticationUrl(current.url, provider)) {
       steps.push({ stage: 'attachment', outcome: 'login_required' });
       result = { ready: false, detail: `Sign in to ${ADAPTERS[provider].label} and run a new check.` };
-    } else if (current.status === 'loading' || classifyProviderPage(current.url ?? '', provider).kind !== 'entry') {
+    } else if (classifyProviderPage(current.url ?? '', provider).kind !== 'entry' || !await isPageUsable(current, tabId, provider)) {
       steps.push({ stage: 'attachment', outcome: 'unavailable' });
       result = { ready: false, detail: 'The test tab did not reach a new provider chat.' };
     } else {
@@ -574,6 +585,8 @@ async function mutateProvider(
     } else if (reason === 'submission_attempted' && sender?.frameId === 0 && (status === 'submitting' || status === 'manual_required')
       && previousSubmission === 'pending') {
       providerRun.submission = 'attempted';
+      // Resuming setup after this could send the query twice.
+      providerRun.detachedSetupStatus = undefined;
     } else if (reason === 'submission_confirmed' && sender?.frameId === 0 && status === 'researching' && previousSubmission === 'attempted') {
       providerRun.submission = 'confirmed';
     }
@@ -598,7 +611,9 @@ async function mutateProvider(
       const query = composeQuery(storedRun.query, providerRun.appendString);
       submittedQuery = grokExpert === true ? grokExpertQuery(query) : query;
     }
-    const changed = providerRun.status !== status || providerRun.statusDetail !== detail || providerRun.submittedQuery !== submittedQuery;
+    // Recording a Send says nothing new about what the user should do.
+    const statusDetail = reason === 'submission_attempted' ? providerRun.statusDetail : detail;
+    const changed = providerRun.status !== status || providerRun.statusDetail !== statusDetail || providerRun.submittedQuery !== submittedQuery;
     providerRun.submittedQuery = submittedQuery;
     const firstTimeout = timeout && providerRun.researchTimedOutAt === undefined;
     const enteredResearch = status === 'researching' && providerRun.status !== 'researching';
@@ -606,7 +621,7 @@ async function mutateProvider(
       && (providerRun.submittedAt === undefined || submittedAt > providerRun.submittedAt);
     if (verifiedPage.kind === 'detached') rememberDetachedSetupPhase(providerRun);
     providerRun.status = status;
-    providerRun.statusDetail = detail;
+    providerRun.statusDetail = statusDetail;
     if (verifiedPage.kind === 'detached') providerRun.detachedAt ??= Date.now();
     else if (verifiedPage.kind !== 'interrupted') providerRun.detachedAt = undefined;
     if (status === 'opening' || status === 'awaiting_ready' || status === 'setting_mode' || status === 'submitting'
@@ -629,7 +644,7 @@ async function mutateProvider(
       await settleProvider(runId, provider, status === 'complete');
       return run;
     }
-    if (changed && (status === 'awaiting_user' || status === 'manual_required')) {
+    if (changed && reason !== 'submission_attempted' && (status === 'awaiting_user' || status === 'manual_required')) {
       void createPlatform().notify(`attention:${runId}:${provider}`, `${ADAPTERS[provider].label} needs your input`, detail || 'Open the provider tab to continue.')
         .catch((error) => trace('notification.failure', { runId, provider }, error));
     }
@@ -2081,10 +2096,9 @@ async function handleRequest(message: RuntimeRequest, sender: Browser.runtime.Me
           );
         }
         const exportResponse = message.type === 'provider:copy-current' ? copyCurrentResponse : downloadCurrentResponse;
-        await exportResponse(providerRun.tabId, message.provider, {
-          runId: run.id,
-          conversationKey,
-        });
+        // An unverified run has no chat of its own, so export the one that its tab shows.
+        await exportResponse(providerRun.tabId, message.provider,
+          submissionIsUnverified(providerRun) ? undefined : { runId: run.id, conversationKey });
         return { ok: true };
       }
       case 'provider:save':
