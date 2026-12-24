@@ -662,7 +662,13 @@ describe('provider reliability regressions', () => {
     document.body.innerHTML = `<div id="prompt-textarea" contenteditable="true" role="textbox" style="position:fixed"></div><button data-testid="deep-research-pill" style="position:fixed"></button><button data-testid="send-button" style="position:fixed">Send</button>`;
     const composer = document.querySelector<HTMLElement>('#prompt-textarea')!;
     composer.addEventListener('paste', (event) => { composer.textContent = (event as ClipboardEvent).clipboardData!.getData('text/plain'); });
-    const send = vi.fn(() => { composer.textContent = ''; answer(); });
+    const send = vi.fn(() => {
+      const prompt = document.createElement('div');
+      prompt.dataset.messageAuthorRole = 'user';
+      prompt.textContent = composer.textContent;
+      answer();
+      document.body.prepend(prompt);
+    });
     document.querySelector('[data-testid="send-button"]')!.addEventListener('click', send);
     return send;
   }

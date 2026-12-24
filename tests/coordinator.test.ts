@@ -3756,16 +3756,86 @@ describe('durable acceptance and state recovery regressions', () => {
     })));
     await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
   });
-  it('exports the visible chat of a run that needs a fresh start', async () => {
+  it.each(['entry', 'conversation'] as const)('recovers a pending pre-Send detour on return to a %s page', async (destination) => {
+    const stored = run({ claude: { ...provider('claude', 1, 'submitting'), submission: 'pending' } });
+    await putRun(stored);
+    const detour = 'https://claude.ai/settings/account';
+    await expect(coordinatorTestHooks.handleRequest({
+      type: 'content:state', runId: stored.id, provider: 'claude', status: 'manual_required', reason: 'provider_navigation',
+    }, { ...contentSender(1, detour), frameId: 0 })).resolves.toMatchObject({ ok: true });
+    expect((await getRun(stored.id))?.providerRuns.claude?.detachedSetupStatus).toBe('setting_mode');
+
+    const url = destination === 'entry' ? ADAPTERS.claude.entryUrl : 'https://claude.ai/chat/another';
+    tabsGet.mockResolvedValue({ id: 1, url } as Browser.tabs.Tab);
+    await coordinatorTestHooks.handleRequest({ type: 'content:hello', provider: 'claude', url }, contentSender(1, url));
+    expect((await getRun(stored.id))?.providerRuns.claude?.status).toBe(destination === 'entry' ? 'setting_mode' : 'manual_required');
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
+
+  it('rejects a stale fresh-run report after a Send was recorded', async () => {
+    const chat = 'https://claude.ai/chat/ours';
+    const stored = run({ claude: { ...provider('claude', 1, 'submitting'), submission: 'pending' } });
+    await putRun(stored);
+    const input = { type: 'content:state', runId: stored.id, provider: 'claude' } as const;
+    await expect(coordinatorTestHooks.handleRequest({
+      ...input, status: 'submitting', reason: 'submission_attempted',
+    }, { ...contentSender(1, ADAPTERS.claude.entryUrl), frameId: 0 })).resolves.toMatchObject({
+      ok: true, providerState: { submission: 'attempted' },
+    });
+    const reloaded = { ...contentSender(1, chat), frameId: 0 };
+    await expect(coordinatorTestHooks.handleRequest({
+      ...input, status: 'manual_required', reason: 'fresh_run_required', conversationKey: chat,
+    }, reloaded)).resolves.toMatchObject({ ok: false, code: 'invalid_transition', providerState: { submission: 'attempted' } });
+    await expect(coordinatorTestHooks.handleRequest({
+      ...input, status: 'researching', reason: 'submission_confirmed', conversationKey: chat,
+    }, reloaded)).resolves.toMatchObject({ ok: true, providerState: { submission: 'confirmed', conversationKey: chat } });
+  });
+
+  it.each(['provider:copy-current', 'provider:download-current'] as const)('rejects a prior-session tab before %s', async (type) => {
+    const stored = run({ chatgpt: { ...provider('chatgpt', 47, 'interrupted'), submission: 'attempted' } });
+    stored.browserSessionId = 'previous-session';
+    await putRun(stored);
+    tabsGet.mockResolvedValue({ id: 47, url: 'https://chatgpt.com/c/unrelated' } as Browser.tabs.Tab);
+    await expect(coordinatorTestHooks.handleRequest({ type, runId: stored.id, provider: 'chatgpt' }, {}))
+      .resolves.toMatchObject({ ok: false, code: 'conversation_mismatch' });
+    expect(tabsGet).not.toHaveBeenCalled();
+    expect(platform.writeClipboard).not.toHaveBeenCalled();
+    expect(platform.downloadText).not.toHaveBeenCalled();
+  });
+
+  it.each(['provider:copy-current', 'provider:download-current'] as const)('exports the visible chat of an unverified run through %s', async (type) => {
     const chat = 'https://chatgpt.com/c/already-there';
     const stored = run({ chatgpt: { ...provider('chatgpt', 47, 'manual_required'), submission: 'fresh_run_required' } });
     await putRun(stored);
     tabsGet.mockResolvedValue({ id: 47, url: chat, title: 'Chat' } as Browser.tabs.Tab);
     platform.sendTabEvent.mockImplementation(async (_tabId, event) => ((event as { type: string }).type === 'content:ping' ? { ok: true }
       : { provider: 'chatgpt', pageUrl: chat, activeRunId: stored.id, conversationKey: chat, domMarkdown: 'The visible answer.', domCitations: [] }));
-    await expect(coordinatorTestHooks.handleRequest({ type: 'provider:copy-current', runId: stored.id, provider: 'chatgpt' }, {}))
+    await expect(coordinatorTestHooks.handleRequest({ type, runId: stored.id, provider: 'chatgpt' }, {}))
       .resolves.toMatchObject({ ok: true });
-    expect(platform.writeClipboard).toHaveBeenLastCalledWith(expect.stringContaining('The visible answer.'));
+    if (type === 'provider:copy-current') {
+      expect(platform.writeClipboard).toHaveBeenLastCalledWith(expect.stringContaining('The visible answer.'));
+    } else {
+      expect(platform.downloadText).toHaveBeenLastCalledWith('chatgpt-chat.md', expect.stringContaining('The visible answer.'));
+    }
+  });
+
+  it('restores a Gemini ambiguity hold without promoting the run back to researching', async () => {
+    const url = 'https://gemini.google.com/app/ours';
+    const stored = run({ gemini: { ...provider('gemini', 48, 'researching'), submission: 'confirmed', conversationKey: url } });
+    await putRun(stored);
+    const sender = { ...contentSender(48, url), frameId: 0 };
+    const input = { type: 'content:state', runId: stored.id, provider: 'gemini', conversationKey: url } as const;
+    const geminiReportAwaiting = 'the same conversation and report card';
+    await expect(coordinatorTestHooks.handleRequest({
+      ...input, status: 'manual_required', reason: 'gemini_report_ambiguous', geminiReportAwaiting,
+    }, sender)).resolves.toMatchObject({ ok: true, providerState: { status: 'manual_required', geminiReportAwaiting } });
+    await expect(coordinatorTestHooks.handleRequest({ ...input, status: 'researching' }, sender))
+      .resolves.toMatchObject({ ok: false, code: 'invalid_transition', providerState: { geminiReportAwaiting } });
+    await coordinatorTestHooks.handleRequest({ type: 'content:hello', provider: 'gemini', url }, sender);
+    await vi.waitFor(() => expect(platform.sendTabEvent).toHaveBeenCalledWith(48, expect.objectContaining({
+      type: 'content:start', resumeOnly: true, status: 'manual_required', geminiReportAwaiting,
+    })));
+    expect(await getJob(`${stored.id}:gemini`)).toBeUndefined();
   });
   it('uses the verified tab conversation when a same-document provider sender still has its entry URL', async () => {
     const stored = run({claude:{...provider('claude',1,'submitting'),submission:'attempted'}});

@@ -194,6 +194,8 @@ export interface ProviderRun {
   researchTimedOutAt?: number;
   conversationKey?: string;
   chatgptPlanStartAuthorized?: boolean;
+  /** The Gemini reply whose full report could not be identified. */
+  geminiReportAwaiting?: string;
   completedAt?: number;
   captureId?: string;
   /** Revision of the report or failure artifact that should be saved. */

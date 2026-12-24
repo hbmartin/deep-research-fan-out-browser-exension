@@ -190,6 +190,10 @@ function structurallySeparatedText(root: HTMLElement): string {
   return normalizeVisibleText(output);
 }
 
+export function visibleMessageText(root: HTMLElement, excludedSelector: string): string {
+  return structurallySeparatedText(cloneVisibleContent(root, `${RESPONSE_CONTENT_EXCLUSIONS}, ${excludedSelector}`));
+}
+
 export function createResponseSnapshot(root: HTMLElement): ResponseSnapshot {
   const content = cloneResponseContent(root);
   for (const element of Array.from(content.querySelectorAll('*'))) {

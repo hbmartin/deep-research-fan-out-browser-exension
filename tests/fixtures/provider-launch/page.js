@@ -243,4 +243,9 @@ el('send').addEventListener('click', () => {
   } else {
     el('research').insertAdjacentHTML('beforeend', stopControl);
   }
+  const prompt = document.createElement(provider === 'gemini' ? 'user-query' : 'div');
+  if (provider === 'chatgpt') prompt.setAttribute('data-message-author-role', 'user');
+  else if (provider !== 'gemini') prompt.setAttribute('data-testid', 'user-message');
+  prompt.innerText = text;
+  el('research').prepend(prompt);
 });
