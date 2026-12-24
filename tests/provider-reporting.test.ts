@@ -59,6 +59,22 @@ describe('serialized provider reporting', () => {
     expect(accepted.mock.calls.map(([value]) => value.status)).toEqual(['researching', 'manual_required']);
   });
 
+  it('releases later states when a bounded report expires and ignores its late reply', async () => {
+    let acknowledge!: (value: unknown) => void;
+    const send = vi.fn().mockImplementationOnce(() => new Promise((resolve) => { acknowledge = resolve; })).mockResolvedValue({ ok: true });
+    const { instance, accepted } = reporter(send);
+    const deadline = new AbortController();
+    const error = new Error('Launch time expired.');
+    const expired = expect(instance.report(request(), deadline.signal)).rejects.toBe(error);
+    const next = instance.report(request('manual_required'));
+    deadline.abort(error);
+    await Promise.all([expired, next, instance.idle()]);
+    acknowledge({ ok: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(accepted.mock.calls.map(([value]) => value.status)).toEqual(['manual_required']);
+  });
+
   it.each(['invalid_transition', 'provider_terminal', 'run_not_found'])('does not resend permanent %s rejections', async (code) => {
     const send = vi.fn().mockResolvedValue({ ok: false, code, error: 'rejected', providerState: { status: 'complete' } });
     const { instance, rejected } = reporter(send);

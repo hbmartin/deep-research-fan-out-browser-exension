@@ -17,7 +17,7 @@ export interface CurrentResponseSnapshot {
 export type RuntimeErrorCode = 'provider_terminal' | 'invalid_transition' | 'run_not_found'
   | 'conversation_mismatch' | 'capture_review_required';
 export type ContentStateReason = 'research_timeout' | 'provider_navigation'
-  | 'submission_attempted' | 'submission_confirmed' | 'fresh_run_required';
+  | 'submission_attempted' | 'submission_confirmed' | 'fresh_run_required' | 'automatic_send_blocked';
 
 export interface ProviderSnapshot {
   status: ProviderRunStatus;

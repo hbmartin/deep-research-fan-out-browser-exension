@@ -573,9 +573,13 @@ async function mutateProvider(
   const { run, value: changed } = await mutateStoredRun(runId, (storedRun) => {
     const providerRun = storedRun.providerRuns[provider];
     if (!providerRun) throw new CoordinatorRequestError('Provider run not found.', 'run_not_found');
+    const blockedSend = reason === 'automatic_send_blocked' && status === 'manual_required';
+    const senderUrl = sender?.url ?? sender?.tab?.url ?? '';
+    const detached = status === 'manual_required' && (reason === 'provider_navigation'
+      || (blockedSend && classifyProviderPage(senderUrl, provider).kind === 'unsupported'));
     const navigationMode = status === 'interrupted'
       ? 'interrupted'
-      : reason === 'provider_navigation' && status === 'manual_required'
+      : detached
         ? 'detached'
         : 'normal';
     const verifiedPage = verifyContentPage(providerRun, sender ?? {}, conversationKey, navigationMode);
@@ -606,6 +610,9 @@ async function mutateProvider(
       throw new CoordinatorRequestError('Setup can resume only after a recorded pre-submission redirect.', 'invalid_transition', providerSnapshot(providerRun));
     }
     validateProviderTransition(providerRun, status);
+    if (blockedSend && !submissionIsUnverified(providerRun)) {
+      throw new CoordinatorRequestError('The provider submission is already verified.', 'invalid_transition', providerSnapshot(providerRun));
+    }
     const previousConversationKey = normalizeConversationKey(providerRun.conversationKey, provider);
     const previouslyDetached = providerRun.detachedAt !== undefined;
     const mayBind = !submissionIsUnverified(providerRun) && verifiedPage.kind === 'conversation';
@@ -627,7 +634,8 @@ async function mutateProvider(
     const enteredResearch = status === 'researching' && providerRun.status !== 'researching';
     const refreshedResearchInterval = status === 'researching' && submittedAt !== undefined
       && (providerRun.submittedAt === undefined || submittedAt > providerRun.submittedAt);
-    if (verifiedPage.kind === 'detached') rememberDetachedSetupPhase(providerRun);
+    if (blockedSend) providerRun.detachedSetupStatus = undefined;
+    else if (verifiedPage.kind === 'detached') rememberDetachedSetupPhase(providerRun);
     providerRun.status = status;
     providerRun.statusDetail = statusDetail;
     if (verifiedPage.kind === 'detached') providerRun.detachedAt ??= Date.now();

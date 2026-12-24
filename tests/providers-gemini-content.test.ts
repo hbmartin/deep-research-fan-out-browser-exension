@@ -617,9 +617,11 @@ describe('Gemini report panel', () => {
     expect(storedStatus).toBe('researching');
   });
 
-  it('reads a report by its title once a same-title card has left the page', async () => {
+  it('reads a newly opened report by title once a same-title card has left the page', async () => {
     document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
-    document.querySelector('#second')!.addEventListener('click', () => panel('Findings of the latest report.', link));
+    document.querySelector('#second')!.addEventListener('click', () => {
+      if (!document.querySelector('#first')) panel('Findings of the latest report.', link);
+    });
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     await start('researching', false, Date.now());
     await vi.advanceTimersByTimeAsync(10_000);
@@ -631,16 +633,48 @@ describe('Gemini report panel', () => {
     })]);
   });
 
-  it.each(['a unique title', 'a same-title card that names its panel'])('waits for a loading panel of %s without clicking the card', async (kind) => {
-    document.body.innerHTML = (kind === 'a unique title' ? '' : answerWithCard('first')) + answerWithCard('second');
+  it.each([['has only a title', false], ['shares a panel link', true]])('keeps the older panel unverified when it %s and its card is removed', async (_name, sharedLink) => {
+    document.body.innerHTML = answerWithCard('first') + answerWithCard('second');
+    panel('Findings of the older report.', '<a href="https://example.com/older">Older source</a>', 'older-panel');
+    if (sharedLink) {
+      for (const card of document.querySelectorAll('gem-processing-card')) card.setAttribute('aria-controls', 'older-panel');
+    }
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await start('researching', false, Date.now());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(captures()).toHaveLength(0);
+    document.querySelector('#first')!.closest('model-response')!.remove();
+
+    const exported = expect(listener({ type: 'capture:dom-current', provider: 'gemini' })).rejects.toThrow('could not be verified');
+    await vi.advanceTimersByTimeAsync(40_000);
+    await exported;
+    expect(captures()).toEqual([expect.objectContaining({
+      domMarkdown: expect.stringContaining('Your report is ready.'),
+      domCitations: [],
+      sourceWarnings: [expect.stringContaining('same title')],
+    })]);
+  });
+
+  it.each([
+    ['a unique title', false, false],
+    ['a same-title card that names its panel', true, false],
+    ['a same-title card that names its panel before the heading loads', true, true],
+  ])('waits for a loading panel of %s without clicking the card', async (_name, sameTitle, lateHeading) => {
+    document.body.innerHTML = (sameTitle ? answerWithCard('first') : '') + answerWithCard('second');
     panel('The full research findings are in this panel.', link, 'latest-panel');
     const card = document.querySelector('#second')!;
     card.setAttribute('aria-controls', 'latest-panel');
-    const click = vi.fn();
+    const opened = document.querySelector('#latest-panel')!;
+    const heading = opened.querySelector('h2')!;
+    if (lateHeading) heading.textContent = '';
+    const click = vi.fn(() => opened.remove());
     card.addEventListener('click', click);
     const body = document.querySelector('#extended-response-markdown-content')!;
     body.setAttribute('aria-busy', 'true');
-    setTimeout(() => body.setAttribute('aria-busy', 'false'), 6000);
+    setTimeout(() => {
+      heading.textContent = 'Shared title';
+      body.setAttribute('aria-busy', 'false');
+    }, 6000);
     await start('researching', false, Date.now());
     await vi.advanceTimersByTimeAsync(15_000);
     expect(click).not.toHaveBeenCalled();

@@ -3757,6 +3757,24 @@ describe('durable acceptance and state recovery regressions', () => {
     })));
     await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
   });
+  it('keeps a timed-out Send manual when the tab returns before the record was acknowledged', async () => {
+    const stored = run({ claude: { ...provider('claude', 1, 'manual_required'), submission: 'pending', detachedSetupStatus: 'setting_mode', detachedAt: 1 } });
+    await putRun(stored);
+    const detour = 'https://claude.ai/settings/account';
+    const detail = 'Automatic setup timed out. Check the provider tab before sending.';
+    const request = { type: 'content:state', runId: stored.id, provider: 'claude' } as const;
+    await expect(coordinatorTestHooks.handleRequest({
+      ...request, status: 'manual_required', reason: 'automatic_send_blocked', detail,
+    }, contentSender(1, detour))).resolves.toMatchObject({ ok: true, providerState: { submission: 'pending' } });
+    await expect(coordinatorTestHooks.handleRequest({
+      ...request, status: 'submitting', reason: 'submission_attempted',
+    }, { ...contentSender(1, ADAPTERS.claude.entryUrl), frameId: 0 })).resolves.toMatchObject({ ok: false, code: 'invalid_transition' });
+    await coordinatorTestHooks.handleRequest({ type: 'content:hello', provider: 'claude', url: ADAPTERS.claude.entryUrl }, contentSender(1, ADAPTERS.claude.entryUrl));
+    await vi.waitFor(() => expect(platform.sendTabEvent).toHaveBeenCalledWith(1, expect.objectContaining({
+      type: 'content:start', resumeOnly: true, status: 'manual_required', submission: 'pending',
+    })));
+    await coordinatorTestHooks.handleRequest({ type: 'run:end', runId: stored.id }, {});
+  });
   it.each(['entry', 'conversation'] as const)('recovers a pending pre-Send detour on return to a %s page', async (destination) => {
     const stored = run({ claude: { ...provider('claude', 1, 'submitting'), submission: 'pending' } });
     await putRun(stored);
