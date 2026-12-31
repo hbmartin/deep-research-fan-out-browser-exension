@@ -681,6 +681,35 @@ describe('Gemini report panel', () => {
     expect(captures()).toEqual([expect.objectContaining({ domMarkdown: expect.stringContaining('full research findings') })]);
   });
 
+  it('reads an open panel by its unique title when the card’s link names something else', async () => {
+    document.body.innerHTML = answerWithCard('only');
+    panel('The full research findings are in this panel.', link, 'report-panel');
+    const card = document.querySelector('#only')!;
+    card.insertAdjacentHTML('beforeend', '<button aria-controls="card-menu" aria-label="More options"></button>');
+    const click = vi.fn(() => document.querySelector('#report-panel')!.remove());
+    card.addEventListener('click', click);
+    await start('researching', false, Date.now());
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(click).not.toHaveBeenCalled();
+    expect(captures()).toEqual([expect.objectContaining({ domMarkdown: expect.stringContaining('full research findings') })]);
+  });
+
+  it('opens its card when the linked panel shows another report', async () => {
+    document.body.innerHTML = answerWithCard('only');
+    panel('Findings of another report.', '<a href="https://example.com/other">Other source</a>', 'shared-panel');
+    document.querySelector('#shared-panel h2')!.textContent = 'Another title';
+    const card = document.querySelector('#only')!;
+    card.setAttribute('aria-controls', 'shared-panel');
+    const click = vi.fn(() => panel('Findings of this report.', link, 'shared-panel'));
+    card.addEventListener('click', click);
+    await start('researching', false, Date.now());
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(captures()).toEqual([expect.objectContaining({
+      domMarkdown: expect.stringContaining('Findings of this report.'), domCitations: [expect.objectContaining({ url: 'https://example.com/used' })],
+    })]);
+  });
+
   it.each([
     ['waits for a slow source list', 3_000, [expect.objectContaining({ url: 'https://example.com/used' })], undefined],
     ['warns when the source list stays empty', undefined, [], [expect.stringContaining('source list did not load')]],
