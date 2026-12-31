@@ -573,6 +573,16 @@ describe('submission recovery', () => {
     expect(stored).toEqual({ status: 'researching', submission: 'confirmed' });
   });
 
+  it.each(['cdk-visually-hidden', 'visually-hidden'])('confirms a Gemini turn whose bubble has a %s label', async (label) => {
+    page(`<user-query style="position:fixed"><div class="query-text" role="heading" aria-level="2"><span class="${label}">You said</span>
+      <p class="query-text-line">Research topic</p><p class="query-text-line">Compare the evidence</p></div></user-query>${stop}`, 'gemini');
+    stored = { status: 'submitting', submission: 'attempted' };
+    await attach('https://gemini.google.com/app/0123456789abcdef');
+    await start({ provider: 'gemini', submission: 'attempted' });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(stored).toEqual({ status: 'researching', submission: 'confirmed' });
+  });
+
   it('recovers a finished report when the stale pending snapshot loses to a recorded Send', async () => {
     const { send } = page(userMessage(query) + finished('The finished report from the recorded Send. '.repeat(8)), 'claude');
     stored = { status: 'submitting', submission: 'attempted' };
@@ -812,6 +822,47 @@ describe('submission recovery', () => {
     void start({ provider: 'grok', status: 'setting_mode', submission: 'pending', resumeOnly: false });
     await vi.advanceTimersByTimeAsync(10_000);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs setup again after the coordinator refused a setup report', async () => {
+    const { send } = page(researchOn, 'claude');
+    reject = (message) => (message.status === 'submitting' && !message.reason ? 'conversation_mismatch' : undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await launch('claude');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(send).not.toHaveBeenCalled();
+    expect(reasons()).toEqual([]);
+    expect(stored).toEqual({ status: 'setting_mode', submission: 'pending' });
+
+    reject = () => undefined;
+    void start({ status: 'setting_mode', submission: 'pending', resumeOnly: false });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])('runs setup again when its manual stop never reached the coordinator, after a detour: %s', async (detour) => {
+    const { send } = page(researchOn, 'claude');
+    const button = document.querySelector('#send')!;
+    button.remove();
+    reject = (message) => (message.status === 'manual_required' && !message.reason ? 'conversation_mismatch' : undefined);
+    await launch('claude');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(messages).toContainEqual(expect.objectContaining({ status: 'manual_required', detail: expect.stringContaining('send control was unavailable') }));
+    expect(stored.status).toBe('submitting');
+    if (detour) {
+      moveTo('https://claude.ai/settings/account');
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(reasons()).toEqual(['provider_navigation']);
+      expect(stored.status).toBe('manual_required');
+      moveTo(ADAPTERS.claude.entryUrl);
+      stored.status = 'setting_mode';
+    }
+
+    document.body.append(button);
+    void start({ status: 'setting_mode', submission: 'pending', resumeOnly: false });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(stored).toEqual({ status: 'submitting', submission: 'attempted' });
   });
 
   it('records a manual Send of the plain draft after Grok’s Expert setup was interrupted', async () => {

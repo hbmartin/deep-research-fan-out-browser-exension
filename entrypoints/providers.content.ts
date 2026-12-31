@@ -45,7 +45,11 @@ interface ActiveRun {
   /** The research card that was on the page before Send. */
   cardBaseline: HTMLIFrameElement | null;
   userMessageBaseline: ReadonlySet<HTMLElement>;
-  manualSetup?: 'detached' | 'required';
+  /**
+   * Setup stopped without a Send. `detached`: the tab left the new chat. `retryable`: setup was blocked before it
+   * tried to record a Send, so the coordinator may run it again. `required`: only the user may send.
+   */
+  manualSetup?: 'detached' | 'retryable' | 'required';
   timeoutActivity: TimeoutActivity;
   planApproval: PlanApprovalState;
   navigationReported: boolean;
@@ -104,7 +108,8 @@ const PAGE_QUOTA_REGION = '[role="alert"], [role="dialog"], dialog, [role="statu
 const PAGE_QUOTA_TERMINAL = /(?:\b(?:reached|hit|exceeded)\b.{0,120}\b(?:limit|quota)\b|\b(?:limit|quota)\b.{0,60}\b(?:reached|exceeded)\b)/i;
 const USER_MESSAGE = '[data-message-author-role="user"], user-query, [data-test-id="user-query"], [data-testid*="user-message" i]';
 const USER_MESSAGE_LABELS = [
-  CHATGPT_RESEARCH_MENTION, '.sr-only', '[data-testid="deep-research-pill"]', '[data-test-id="deep-research-chip"]',
+  CHATGPT_RESEARCH_MENTION, '.sr-only', '.cdk-visually-hidden', '.visually-hidden',
+  '[data-testid="deep-research-pill"]', '[data-test-id="deep-research-chip"]',
 ].join(', ');
 const PAGE_QUOTA_EXCLUDED_REGION = `nav, aside, [role="navigation"], [contenteditable="true"], textarea, ${USER_MESSAGE}`;
 const PLAN_APPENDED_REPORT_MIN_CHARS = 1000;
@@ -738,7 +743,9 @@ async function stopBeforeSend(
   run: ActiveRun, modelPicker: ChatGptModelPicker, detail: string, reason?: ContentStateReason, status: ProviderRunStatus = 'manual_required',
 ): Promise<void> {
   if (run.stopped) return;
-  if (status === 'manual_required') run.manualSetup = reason === 'provider_navigation' ? 'detached' : 'required';
+  if (status === 'manual_required') {
+    run.manualSetup = reason === 'provider_navigation' ? 'detached' : reason ? 'required' : 'retryable';
+  }
   const restored = await modelPicker.restore(AbortSignal.any([run.abort.signal, AbortSignal.timeout(MODEL_RESTORE_TIMEOUT_MS)]));
   if (active !== run || run.stopped) return;
   const message = detail.replace(` ${MODEL_NOT_RESTORED}`, '');
@@ -1176,10 +1183,16 @@ function geminiReportPanel(card: HTMLElement, title: string): { panel: HTMLEleme
   }
   // A same-title panel can stay open after its own card is removed from the conversation.
   const wasAmbiguous = (panel: HTMLElement) => ambiguousGeminiPanels.get(panel)?.has(title);
-  const candidates = panelIds.length || peers.length
-    ? panels.filter((panel) => panelIds.includes(panel.id) && !peerPanelIds.has(panel.id)
-      && ambiguousGeminiPanels.get(panel)?.get(title) !== panel.id && document.getElementById(panel.id) === panel)
-    : titled.filter((panel) => !wasAmbiguous(panel));
+  const linked = panels.filter((panel) => panelIds.includes(panel.id) && !peerPanelIds.has(panel.id)
+    && ambiguousGeminiPanels.get(panel)?.get(title) !== panel.id && document.getElementById(panel.id) === panel);
+  const byTitle = titled.filter((panel) => !wasAmbiguous(panel));
+  // A card's link can name a menu, or a panel that now shows another report. A unique title still identifies the
+  // panel, and a linked panel counts only while it loads or once it shows this title.
+  const showsAnotherReport = (panel: HTMLElement) => !geminiPanelHasTitle(panel, title)
+    && !!panel.querySelector(`${GEMINI_REPORT_BODY}[aria-busy="false"]`);
+  const candidates = peers.length ? linked
+    : byTitle.length ? byTitle
+      : linked.filter((panel) => !showsAnotherReport(panel));
   return { panel: candidates.length === 1 ? candidates[0]! : null, ambiguous: peers.length > 0 || titled.some(wasAmbiguous) };
 }
 
@@ -1905,6 +1918,9 @@ async function traceAutomation(run: ActiveRun, launchDeadline?: number): Promise
           await stopBeforeSend(run, modelPicker, CHAT_ALREADY_STARTED, 'fresh_run_required');
         } else if (!timedOut && !run.submissionAttempted && page.kind === 'unsupported') {
           await stopBeforeSend(run, modelPicker, `Return to the new ${run.adapter.label} chat to continue setup.`, 'provider_navigation');
+        } else if (error instanceof ContentMessageError) {
+          // The coordinator refused a setup report and kept its own state, so its next start runs setup again.
+          await modelPicker.restore(AbortSignal.any([run.abort.signal, AbortSignal.timeout(MODEL_RESTORE_TIMEOUT_MS)]));
         } else {
           const detail = timedOut ? SETUP_TIMED_OUT : 'Automatic setup could not finish. Check the provider tab before sending.';
           await stopBeforeSend(run, modelPicker, detail, 'automatic_send_blocked');
@@ -1922,7 +1938,7 @@ async function traceAutomation(run: ActiveRun, launchDeadline?: number): Promise
 function observeManualSend(event: MouseEvent | KeyboardEvent): void {
   const run = active;
   if (!event.isTrusted || !run || run.stopped || run.captureSent || run.automation
-    || (run.status !== 'manual_required' && run.manualSetup !== 'required')
+    || (run.status !== 'manual_required' && run.manualSetup !== 'required' && run.manualSetup !== 'retryable')
     || hasVerifiedSubmission(run) || run.submission === 'fresh_run_required'
     || classifyProviderPage(location.href, run.adapter.id).kind !== 'entry' || !(event.target instanceof Node)) return;
   const { selectors } = run.adapter;
@@ -1949,7 +1965,11 @@ async function start(event: Extract<BackgroundEvent, { type: 'content:start' }>)
     } else {
       if (!event.resumeOnly && isSetupProviderStatus(event.status) && !active.submissionAttempted
         && active.manualSetup !== 'required') {
-        if (active.status === 'manual_required' && active.submittedAt === undefined) active.manualSetup = undefined;
+        // The coordinator returns to setup only after a recorded detour.
+        const restored = active.status === 'manual_required' && active.submittedAt === undefined;
+        // This block's report has settled and the coordinator is still in setup, so it never accepted the block.
+        const unacknowledged = active.manualSetup === 'retryable' && !active.automation && !active.reporter.pending;
+        if (restored || unacknowledged) active.manualSetup = undefined;
         applyProviderState(active, { status: event.status, submittedAt: event.submittedAt,
           researchTimedOutAt: event.researchTimedOutAt, conversationKey: event.conversationKey });
       }
